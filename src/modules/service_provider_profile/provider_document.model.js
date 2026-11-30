@@ -55,6 +55,15 @@ const ProviderDocument = sequelize.define('ProviderDocument', {
       key: 'id',
     },
   },
+  doc_code: {
+    type: DataTypes.STRING(60),
+    allowNull: true,
+  },
+  layer: {
+    type: DataTypes.STRING(20),
+    allowNull: false,
+    defaultValue: 'category',
+  },
   document_number: {
     type: DataTypes.STRING(100),
     allowNull: true,
@@ -74,6 +83,14 @@ const ProviderDocument = sequelize.define('ProviderDocument', {
   file_url: {
     type: DataTypes.STRING(500),
     allowNull: false,
+  },
+  file_name: {
+    type: DataTypes.STRING(255),
+    allowNull: true,
+  },
+  mime_type: {
+    type: DataTypes.STRING(100),
+    allowNull: true,
   },
   file_type: {
     type: DataTypes.STRING(50),
@@ -102,6 +119,14 @@ const ProviderDocument = sequelize.define('ProviderDocument', {
   },
   rejection_reason: {
     type: DataTypes.TEXT,
+    allowNull: true,
+  },
+  admin_remark: {
+    type: DataTypes.TEXT,
+    allowNull: true,
+  },
+  rule_id: {
+    type: DataTypes.BIGINT,
     allowNull: true,
   },
   metadata: {

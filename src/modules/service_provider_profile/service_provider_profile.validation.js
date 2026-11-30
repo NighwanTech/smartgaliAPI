@@ -1,3 +1,5 @@
+import Joi from 'joi';
+
 export const updateNotificationPreferencesSchema = Joi.object({
   notifBookings: Joi.boolean().optional(),
   newBookingRequests: Joi.boolean().optional(),
@@ -12,8 +14,6 @@ export const updateNotificationPreferencesSchema = Joi.object({
   settlementsPayouts: Joi.boolean().optional(),
   notif_payouts: Joi.boolean().optional(),
 }).min(1);
-
-﻿import Joi from 'joi';
 
 export const updateOperationalPreferencesSchema = Joi.object({
   auto_accept_bookings: Joi.boolean().optional(),
@@ -36,12 +36,14 @@ export const updateProviderProfileSchema = Joi.object({
   notification_preferences: Joi.alternatives().try(Joi.object(), Joi.string()).optional(),
   notificationPreferences: Joi.alternatives().try(Joi.object(), Joi.string()).optional(),
   service_category_id: Joi.number().integer().positive().allow(null).optional(),
+  category_id: Joi.number().integer().positive().allow(null).optional(),
   business_name: Joi.string().trim().max(255).allow(null, '').optional(),
   businessName: Joi.string().trim().max(255).allow(null, '').optional(),
   provider_type: Joi.string().valid('Independent Professional', 'Agency / Team').optional(),
   description: Joi.string().trim().max(2000).allow(null, '').optional(),
   experience: Joi.alternatives().try(Joi.string().trim().max(100), Joi.number()).allow(null, '').optional(),
   hourly_rate: Joi.number().min(0).max(999999.99).allow(null).optional(),
+  hourlyRate: Joi.number().min(0).max(999999.99).allow(null).optional(),
   is_online: Joi.boolean().optional(),
   languages: Joi.array()
     .items(Joi.string().trim().min(1).max(50))
@@ -50,7 +52,31 @@ export const updateProviderProfileSchema = Joi.object({
     .optional(),
   fullName: Joi.string().trim().min(1).max(100).allow(null, '').optional(),
   service_area: Joi.alternatives().try(Joi.object(), Joi.string()).optional(),
+  serviceArea: Joi.alternatives().try(Joi.object(), Joi.string()).optional(),
   availability: Joi.alternatives().try(Joi.object(), Joi.string()).optional(),
+  pan_number: Joi.string().trim().max(20).allow(null, '').optional(),
+  panNumber: Joi.string().trim().max(20).allow(null, '').optional(),
+  gstin: Joi.string().trim().max(20).allow(null, '').optional(),
+  gst_exempt: Joi.boolean().optional(),
+  gstExempt: Joi.boolean().optional(),
+  legal_entity_type: Joi.string().trim().max(50).allow(null, '').optional(),
+  legalEntityType: Joi.string().trim().max(50).allow(null, '').optional(),
+  gov_id_type: Joi.string().trim().max(50).allow(null, '').optional(),
+  govIdType: Joi.string().trim().max(50).allow(null, '').optional(),
+  gov_id_number: Joi.string().trim().max(100).allow(null, '').optional(),
+  govIdNumber: Joi.string().trim().max(100).allow(null, '').optional(),
+  bank_account_name: Joi.string().trim().max(150).allow(null, '').optional(),
+  bankAccountName: Joi.string().trim().max(150).allow(null, '').optional(),
+  bank_name: Joi.string().trim().max(150).allow(null, '').optional(),
+  bankName: Joi.string().trim().max(150).allow(null, '').optional(),
+  bank_account_number: Joi.string().trim().max(40).allow(null, '').optional(),
+  bankAccountNumber: Joi.string().trim().max(40).allow(null, '').optional(),
+  bank_ifsc: Joi.string().trim().max(20).allow(null, '').optional(),
+  bankIfsc: Joi.string().trim().max(20).allow(null, '').optional(),
+  upi_id: Joi.string().trim().max(100).allow(null, '').optional(),
+  upiId: Joi.string().trim().max(100).allow(null, '').optional(),
+  terms_accepted: Joi.boolean().optional(),
+  termsAccepted: Joi.boolean().optional(),
   is_verified: Joi.forbidden().messages({ 'any.unknown': 'You are not allowed to modify verification status' }),
   verification_status: Joi.forbidden().messages({ 'any.unknown': 'You are not allowed to modify verification status' }),
   rating: Joi.forbidden(),
@@ -59,7 +85,7 @@ export const updateProviderProfileSchema = Joi.object({
 }).unknown(false);
 
 export const updateServiceAreaSchema = Joi.object({
-  city: Joi.string().trim().min(2).max(100).required(),
+  city: Joi.string().trim().max(100).allow('', null).optional(),
   state_id: Joi.number().integer().positive().optional().allow(null),
   district_id: Joi.number().integer().positive().optional().allow(null),
   city_id: Joi.number().integer().positive().optional().allow(null),
@@ -67,11 +93,14 @@ export const updateServiceAreaSchema = Joi.object({
   pincode_id: Joi.number().integer().positive().optional().allow(null),
   localities: Joi.array().items(Joi.string().trim().min(1).max(100)).default([]),
   pincodes: Joi.array().items(Joi.string().trim().pattern(/^\d{6}$/)).default([]),
-  radiusKm: Joi.number().min(0.5).max(100).default(10),
-  radius_km: Joi.number().min(0.5).max(100).optional(),
+  radiusKm: Joi.number().min(0.5).max(150).default(10),
+  radius_km: Joi.number().min(0.5).max(150).optional(),
+  resolved_radius_km: Joi.number().min(0.5).max(150).optional(),
+  custom_radius_km: Joi.number().min(0.5).max(150).optional(),
   centerLatitude: Joi.number().min(-90).max(90).optional().allow(null),
   centerLongitude: Joi.number().min(-180).max(180).optional().allow(null),
   coverageAreas: Joi.array().items(Joi.object().unknown(true)).optional(),
+  coverage_areas: Joi.array().items(Joi.object().unknown(true)).optional(),
 }).unknown(true);
 
 export const updateAvailabilitySchema = Joi.object({
@@ -100,18 +129,29 @@ export const verifyProviderSchema = Joi.object({
 });
 
 export const uploadProviderDocumentSchema = Joi.object({
-  document_type: Joi.string().trim().max(50).optional(),
-  documentType: Joi.string().trim().max(50).optional(),
+  document_type: Joi.string().trim().max(60).optional(),
+  documentType: Joi.string().trim().max(60).optional(),
   document_type_id: Joi.number().integer().positive().optional(),
   documentTypeId: Joi.number().integer().positive().optional(),
+  doc_code: Joi.string().trim().max(60).allow(null, '').optional(),
+  docCode: Joi.string().trim().max(60).allow(null, '').optional(),
+  layer: Joi.string().valid('common', 'category').optional(),
   title: Joi.string().trim().max(255).allow(null, '').optional(),
   document_number: Joi.string().trim().max(100).allow(null, '').optional(),
   documentNumber: Joi.string().trim().max(100).allow(null, '').optional(),
-  expiry_date: Joi.date().iso().allow(null).optional(),
-  expiryDate: Joi.date().iso().allow(null).optional(),
-  issue_date: Joi.date().iso().allow(null).optional(),
-  issueDate: Joi.date().iso().allow(null).optional(),
-});
+  issuing_authority: Joi.string().trim().max(150).allow(null, '').optional(),
+  issuingAuthority: Joi.string().trim().max(150).allow(null, '').optional(),
+  file_name: Joi.string().trim().max(255).allow(null, '').optional(),
+  fileName: Joi.string().trim().max(255).allow(null, '').optional(),
+  replace_document_id: Joi.number().integer().positive().allow(null).optional(),
+  replaceDocumentId: Joi.number().integer().positive().allow(null).optional(),
+  replace: Joi.alternatives().try(Joi.boolean(), Joi.string()).optional(),
+  allow_multiple: Joi.alternatives().try(Joi.boolean(), Joi.string()).optional(),
+  expiry_date: Joi.date().iso().allow(null, '').optional(),
+  expiryDate: Joi.date().iso().allow(null, '').optional(),
+  issue_date: Joi.date().iso().allow(null, '').optional(),
+  issueDate: Joi.date().iso().allow(null, '').optional(),
+}).unknown(true);
 
 export const verifyProviderDocumentSchema = Joi.object({
   status: Joi.string().valid('verified', 'rejected', 'under_review').required(),

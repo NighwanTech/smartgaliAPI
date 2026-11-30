@@ -282,16 +282,41 @@ export const validateCustomerCoverageEligibility = async ({
           }
         }
 
-        // Secondary fallback for RADIUS: Pincode or City match in origin_address or customer address
-        if (!matchedArea && (area.origin_address || area.area_name)) {
-          const areaText = `${area.origin_address || ''} ${area.area_name || ''}`.toLowerCase();
+        // Secondary fallback for RADIUS only when GPS coordinates are unavailable
+        if (!matchedArea && (custLat == null || custLon == null || originLat == null || originLon == null)) {
+          const areaText = `${area.origin_address || ''} ${area.area_name || ''} ${area.city?.name || ''} ${area.locality?.name || ''} ${area.pincode?.pincode || ''}`.toLowerCase();
           const targetPin = String(custPincode || '').trim();
           const targetCity = String(custCity || '').toLowerCase().trim();
+          const targetLoc = String(custLocality || '').toLowerCase().trim();
           const targetAddr = String(custAddress || '').toLowerCase();
 
-          const pinMatch = Boolean(targetPin && (areaText.includes(targetPin) || targetAddr.includes(targetPin)));
-          const cityMatch = Boolean(targetCity && (areaText.includes(targetCity) || targetAddr.includes(targetCity)));
-          if (pinMatch || cityMatch) {
+          let profArea = providerProfile?.service_area;
+          if (typeof profArea === 'string') {
+            try { profArea = JSON.parse(profArea); } catch (_) { profArea = null; }
+          }
+          const areaCity = String(area.city?.name || profArea?.city || '').toLowerCase().trim();
+          const areaLocalities = [
+            ...(area.locality?.name ? [String(area.locality.name).toLowerCase().trim()] : []),
+            ...(Array.isArray(profArea?.localities) ? profArea.localities.map(l => String(l).toLowerCase().trim()).filter(Boolean) : []),
+          ];
+          const areaPincodes = [
+            ...(area.pincode?.pincode ? [String(area.pincode.pincode).trim()] : []),
+            ...(Array.isArray(profArea?.pincodes) ? profArea.pincodes.map(p => String(p).trim()).filter(Boolean) : []),
+          ];
+
+          const pinMatch = Boolean(
+            (targetPin && (areaText.includes(targetPin) || areaPincodes.includes(targetPin) || targetAddr.includes(targetPin))) ||
+            (targetAddr && areaPincodes.some(p => p && targetAddr.includes(p)))
+          );
+          const localityMatch = Boolean(
+            (targetLoc && (areaText.includes(targetLoc) || areaLocalities.some(l => l.includes(targetLoc) || targetLoc.includes(l)))) ||
+            (targetAddr && areaLocalities.some(l => l && targetAddr.includes(l)))
+          );
+          const cityMatch = Boolean(
+            (targetCity && (areaText.includes(targetCity) || (areaCity && areaCity === targetCity))) ||
+            (targetAddr && areaCity && targetAddr.includes(areaCity))
+          );
+          if (pinMatch || localityMatch || cityMatch) {
             matchedArea = area;
             matchedDistanceKm = null;
             matchedAllowedRadiusKm = allowedRadius || 30;
@@ -404,21 +429,26 @@ export const validateCustomerCoverageEligibility = async ({
       };
     }
 
-    // If customer is specifically booking for a residential society or listing is strictly SOCIETY-only:
-    if (custSocietyId || listing?.coverage_scope === 'SOCIETY') {
+    // If customer is specifically booking for a residential society, listing is strictly SOCIETY-only,
+    // or listing has explicit active public coverage zones that did NOT match customer location -> BLOCK:
+    const hasExplicitPublicAreas = coverageAreas.some(
+      (a) => a.is_active !== false && !a.is_deleted && (a.coverage_method || '').toUpperCase() !== 'SOCIETY'
+    );
+    if (hasExplicitPublicAreas || custSocietyId || listing?.coverage_scope === 'SOCIETY') {
       return {
         isEligible: false,
         eligible: false,
         reasonCode: failureReason,
         reason: custSocietyId
           ? 'This service is not available for your selected residential society.'
-          : 'This service is exclusively available to approved residential societies.',
+          : (listing?.coverage_scope === 'SOCIETY'
+              ? 'This service is exclusively available to approved residential societies.'
+              : 'Service location is outside the configured coverage zones for this service.'),
         distanceKm: null,
       };
     }
 
-    // For public bookings where child coverage areas were only defined for societies or none matched,
-    // continue to Step 5 provider profile operational radius fallback!
+    // For listings with only SOCIETY child areas and no public zones defined, continue to Step 5 profile fallback.
   }
 
   // 5. LEGACY SINGLE-AREA FALLBACK (When no child coverage areas matched public location)

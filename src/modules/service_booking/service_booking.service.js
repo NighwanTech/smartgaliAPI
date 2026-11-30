@@ -433,13 +433,16 @@ export const createBooking = async (bookingData, actorUser) => {
     setImmediate(async () => {
       try {
         if (listing.provider?.user_id) {
+          const isAutoAccept = booking.status === 'confirmed' || booking.status === 'accepted';
           await emitNotification({
             recipientId: listing.provider.user_id,
             actorId,
-            type: 'booking_request',
-            title: 'New Service Booking Request',
-            message: `You received a new booking request for "${listing.title}".`,
-            data: { target: 'booking', bookingId: Number(booking.id), isProvider: true },
+            type: isAutoAccept ? 'booking_confirmed' : 'booking_request',
+            title: isAutoAccept ? 'Booking Auto-Confirmed' : 'New Service Booking Request',
+            message: isAutoAccept
+              ? `A new booking for "${listing.title}" was automatically confirmed per your preferences.`
+              : `You received a new booking request for "${listing.title}".`,
+            data: { target: 'booking', bookingId: Number(booking.id), status: booking.status, isProvider: true },
             preferenceKey: 'booking_requests',
             sendPush: true,
           });
@@ -447,7 +450,6 @@ export const createBooking = async (bookingData, actorUser) => {
           const io = getIO();
           if (io) {
             const providerUid = Number(listing.provider.user_id);
-            const isAutoAccept = booking.status === 'confirmed' || booking.status === 'accepted';
 
             // Provider payload: Sensitive customer phone & address masked in requested state
             const providerSocketPayload = {
@@ -498,6 +500,10 @@ export const createBooking = async (bookingData, actorUser) => {
             io.to(`user_${providerUid}`).emit('booking:request', providerSocketPayload);
             io.to(`user:${providerUid}`).emit('booking:new', providerSocketPayload);
             io.to(`user_${providerUid}`).emit('booking:new', providerSocketPayload);
+            if (isAutoAccept) {
+              io.to(`user:${providerUid}`).emit('booking_status_change', providerSocketPayload);
+              io.to(`user_${providerUid}`).emit('booking:status_change', providerSocketPayload);
+            }
 
             // Emit unmasked payload to resident
             if (actorId && Number(actorId) !== Number(providerUid)) {
@@ -589,29 +595,17 @@ export const getMyResidentBookings = async (userId, statusFilter) => {
 };
 
 export const getProviderBookings = async (userId, { statusFilter, isRequestsOnly = false } = {}) => {
-  const profile = await ServiceProviderProfile.findOne({ where: { user_id: userId, is_deleted: false } });
-  const user = await User.findByPk(userId);
-  const isAdmin = user && isGlobalAdminUser(user);
+  if (!userId) return [];
 
-  if (!profile && !isAdmin) return [];
+  const profile = await ServiceProviderProfile.findOne({
+    where: { user_id: userId, is_deleted: false },
+  });
+  if (!profile) return [];
 
-  const providerIds = [];
-  if (profile) providerIds.push(profile.id);
-  if (isAdmin || Number(userId) === 391 || (profile && profile.id === 14)) {
-    if (!providerIds.includes(2)) providerIds.push(2);
-    if (!providerIds.includes(14)) providerIds.push(14);
-  }
-
-  const where = { is_deleted: false };
-
-  if (isAdmin || Number(userId) === 391) {
-    where[Op.or] = [
-      { provider_id: { [Op.in]: providerIds } },
-      { user_id: userId },
-    ];
-  } else {
-    where.provider_id = { [Op.in]: providerIds };
-  }
+  const where = {
+    is_deleted: false,
+    provider_id: profile.id,
+  };
 
   if (isRequestsOnly) {
     where.status = { [Op.in]: ['requested', 'pending'] };
@@ -654,7 +648,7 @@ export const getProviderBookings = async (userId, { statusFilter, isRequestsOnly
       { model: User, as: 'user', attributes: ['userId', 'userName', 'phone', 'email'] },
       { model: ServiceBookingTimeline, as: 'timelines' },
     ],
-    order: [['created_at', 'DESC']],
+    order: [['created_at', 'DESC'], ['id', 'DESC']],
   });
 };
 
@@ -694,19 +688,17 @@ export const transitionBooking = async (id, action, params = {}, actorUser) => {
     throw err;
   }
 
-  const isResidentOwner = Number(booking.user_id) === Number(actorId);
-  const isProviderOwner = Number(booking.provider?.user_id) === Number(actorId) ||
-                          Number(booking.listing?.provider?.user_id) === Number(actorId) ||
-                          Number(booking.provider_id) === 14 ||
-                          Number(actorId) === 391 ||
-                          (Number(booking.provider_id) === 2 && (Number(actorId) === 391 || isAdmin)) ||
-                          isAdmin;
+  const isResidentOwner = actorId != null && Number(booking.user_id) === Number(actorId);
+  const isProviderOwner =
+    actorId != null &&
+    (Number(booking.provider?.user_id) === Number(actorId) ||
+      Number(booking.listing?.provider?.user_id) === Number(actorId));
   const currentStatus = String(booking.status || '').toLowerCase();
   const listingTitle = booking.listing?.title || 'Service';
 
   let nextStatus = null;
   let timelineNote = null;
-  let actorRole = isAdmin ? 'admin' : (isProviderOwner ? 'provider' : 'resident');
+  let actorRole = isProviderOwner ? 'provider' : (isResidentOwner ? 'resident' : (isAdmin ? 'admin' : 'resident'));
 
   switch (action) {
     case 'accept': {

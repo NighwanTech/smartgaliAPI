@@ -1,11 +1,14 @@
 import path from 'path';
 import fs from 'fs';
 import env from '../../config/env.js';
+import sequelize from '../../config/db.js';
 import { Op } from 'sequelize';
 import ServiceProviderProfile from './service_provider_profile.model.js';
 import ProviderDocument from './provider_document.model.js';
 import User from '../user/user.model.js';
 import UserProfile from '../userProfile/userProfile.model.js';
+import UserAddress from '../profile/user_address.model.js';
+import businessCoverageService from '../business_profile/business_coverage.service.js';
 import ServiceCategory from '../service_category/service_category.model.js';
 import KycDocumentType from '../service_category/kyc_document_type.model.js';
 import CategoryDocumentRequirement from '../service_category/category_document_requirement.model.js';
@@ -15,6 +18,231 @@ import { emitNotification } from '../notification/notification.service.js';
 import { audit } from '../audit_log/audit_log.service.js';
 import { getImageUrl } from '../../utils/fileUpload.js';
 import { logger } from '../../utils/logger.js';
+
+const PAN_REGEX = /^[A-Z]{5}[0-9]{4}[A-Z]{1}$/;
+const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
+const IFSC_REGEX = /^[A-Z]{4}0[A-Z0-9]{6}$/;
+
+const PROVIDER_PROFILE_KYC_COLUMNS = [
+  ['pan_number', 'VARCHAR(20) NULL'],
+  ['gstin', 'VARCHAR(20) NULL'],
+  ['gst_exempt', 'TINYINT(1) NOT NULL DEFAULT 1'],
+  ['legal_entity_type', "VARCHAR(50) NOT NULL DEFAULT 'individual'"],
+  ['gov_id_type', 'VARCHAR(50) NULL'],
+  ['gov_id_number', 'VARCHAR(100) NULL'],
+  ['bank_account_name', 'VARCHAR(150) NULL'],
+  ['bank_name', 'VARCHAR(150) NULL'],
+  ['bank_account_number', 'VARCHAR(40) NULL'],
+  ['bank_ifsc', 'VARCHAR(20) NULL'],
+  ['upi_id', 'VARCHAR(100) NULL'],
+  ['rejection_reason', 'TEXT NULL'],
+  ['submitted_at', 'DATETIME NULL'],
+  ['reviewed_by', 'BIGINT NULL'],
+  ['reviewed_at', 'DATETIME NULL'],
+  ['terms_accepted', 'TINYINT(1) NOT NULL DEFAULT 0'],
+  ['terms_accepted_at', 'DATETIME NULL'],
+];
+
+const PROVIDER_DOCUMENT_KYC_COLUMNS = [
+  ['doc_code', 'VARCHAR(60) NULL'],
+  ['layer', "VARCHAR(20) NOT NULL DEFAULT 'category'"],
+  ['file_name', 'VARCHAR(255) NULL'],
+  ['mime_type', 'VARCHAR(100) NULL'],
+  ['admin_remark', 'TEXT NULL'],
+  ['rule_id', 'BIGINT NULL'],
+];
+
+const PROVIDER_COMMON_KYC_RULES = Object.freeze([
+  {
+    doc_code: 'PROVIDER_GOV_ID',
+    code: 'identity_proof',
+    title: 'Owner Aadhaar / Govt ID Proof',
+    layer: 'common',
+    is_mandatory: true,
+    requires_expiry: false,
+    needs_number: true,
+    number_label: 'Govt ID / Aadhaar Number',
+    number_placeholder: 'XXXX-XXXX-XXXX',
+    number_regex: null,
+    help_text: 'Upload clear scan of Aadhaar Card, Driving License, or Passport.',
+    requires_file: true,
+    display_order: 1,
+  },
+  {
+    doc_code: 'PROVIDER_PAN',
+    code: 'identity_proof',
+    title: 'Owner PAN Card',
+    layer: 'common',
+    is_mandatory: true,
+    requires_expiry: false,
+    needs_number: true,
+    number_label: 'PAN Card Number',
+    number_placeholder: 'ABCDE1234F',
+    number_regex: '^[A-Z]{5}[0-9]{4}[A-Z]{1}$',
+    help_text: '10-character PAN Card issued by Income Tax Dept.',
+    requires_file: true,
+    display_order: 2,
+  },
+  {
+    doc_code: 'PROVIDER_ADDRESS',
+    code: 'address_proof',
+    title: 'Address / Utility Proof',
+    layer: 'common',
+    is_mandatory: false,
+    requires_expiry: false,
+    needs_number: false,
+    number_label: null,
+    number_placeholder: null,
+    number_regex: null,
+    help_text: 'Electricity bill, Rent agreement, or Municipal utility bill.',
+    requires_file: true,
+    display_order: 3,
+  },
+  {
+    doc_code: 'PROVIDER_BANK_PROOF',
+    code: 'other',
+    title: 'Cancelled Cheque / Bank Passbook',
+    layer: 'common',
+    is_mandatory: false,
+    requires_expiry: false,
+    needs_number: true,
+    number_label: 'Bank Account / Cheque Ref',
+    number_placeholder: 'Account / Cheque Number',
+    number_regex: null,
+    help_text: 'Proof matching payout bank account holder name.',
+    requires_file: true,
+    display_order: 4,
+  },
+]);
+
+let providerKycSchemaPromise = null;
+
+export const ensureProviderKycSchemaReady = async () => {
+  if (!providerKycSchemaPromise) {
+    providerKycSchemaPromise = (async () => {
+      try {
+        const [profileCols] = await sequelize.query('SHOW COLUMNS FROM service_provider_profiles');
+        const profileSet = new Set(profileCols.map((c) => String(c.Field).toLowerCase()));
+        for (const [colName, colDef] of PROVIDER_PROFILE_KYC_COLUMNS) {
+          if (!profileSet.has(colName.toLowerCase())) {
+            await sequelize.query(`ALTER TABLE service_provider_profiles ADD COLUMN ${colName} ${colDef}`);
+          }
+        }
+        const [docCols] = await sequelize.query('SHOW COLUMNS FROM provider_documents');
+        const docSet = new Set(docCols.map((c) => String(c.Field).toLowerCase()));
+        for (const [colName, colDef] of PROVIDER_DOCUMENT_KYC_COLUMNS) {
+          if (!docSet.has(colName.toLowerCase())) {
+            await sequelize.query(`ALTER TABLE provider_documents ADD COLUMN ${colName} ${colDef}`);
+          }
+        }
+      } catch (err) {
+        logger.warn(`[ProviderKYC] Schema ensure check skipped/deferred: ${err.message}`);
+      }
+    })();
+  }
+  return providerKycSchemaPromise;
+};
+
+const formatProviderDocumentRow = (doc) => {
+  const plain = doc?.toJSON ? doc.toJSON() : { ...doc };
+  const resolvedFileName = plain.file_name || (plain.file_url ? path.basename(String(plain.file_url)) : null);
+  const resolvedMime = plain.mime_type || plain.file_type || null;
+  return {
+    id: plain.id,
+    provider_id: plain.provider_id,
+    user_id: plain.user_id,
+    document_type: plain.document_type,
+    document_type_id: plain.document_type_id ?? null,
+    doc_code: plain.doc_code || null,
+    layer: plain.layer || 'category',
+    title: plain.title || plain.document_type || 'Document',
+    document_number: plain.document_number ?? null,
+    expiry_date: plain.expiry_date ?? null,
+    issue_date: plain.issue_date ?? null,
+    file_url: plain.file_url,
+    file_name: resolvedFileName,
+    mime_type: resolvedMime,
+    file_type: resolvedMime,
+    file_size: plain.file_size != null ? Number(plain.file_size) : null,
+    status: plain.status || 'under_review',
+    rejection_reason: plain.rejection_reason ?? null,
+    admin_remark: plain.admin_remark || plain.rejection_reason || null,
+    verified_at: plain.verified_at ?? null,
+    metadata: plain.metadata || null,
+    created_at: plain.created_at ?? null,
+    updatedAt: plain.updatedAt ?? null,
+  };
+};
+
+const deriveCategoryRuleMeta = (docType) => {
+  const code = String(docType?.code || '').toLowerCase();
+  const title = String(docType?.name || '').toLowerCase();
+  if (code.includes('identity') || title.includes('pan') || title.includes('aadhaar')) {
+    return {
+      doc_code: title.includes('pan') ? 'PROVIDER_PAN' : 'CAT_IDENTITY_PROOF',
+      needs_number: true,
+      number_label: 'ID / Document Number',
+      number_placeholder: title.includes('pan') ? 'ABCDE1234F' : 'Enter ID Number',
+      number_regex: title.includes('pan') ? '^[A-Z]{5}[0-9]{4}[A-Z]{1}$' : null,
+    };
+  }
+  if (code.includes('trade') || code.includes('license')) {
+    return {
+      doc_code: `CAT_${docType.id}_LICENSE`,
+      needs_number: true,
+      number_label: 'License / Reg. Number',
+      number_placeholder: 'e.g. LIC-2026-XXXX',
+      number_regex: null,
+    };
+  }
+  if (code.includes('skill') || code.includes('cert')) {
+    return {
+      doc_code: `CAT_${docType.id}_CERT`,
+      needs_number: true,
+      number_label: 'Certificate / Registration No.',
+      number_placeholder: 'Optional Certificate No.',
+      number_regex: null,
+    };
+  }
+  return {
+    doc_code: `CAT_${docType?.id || code.toUpperCase()}`,
+    needs_number: false,
+    number_label: 'Document Number (Optional)',
+    number_placeholder: null,
+    number_regex: null,
+  };
+};
+
+const validateTaxAndBankFields = (fields) => {
+  if (fields.pan_number !== undefined && fields.pan_number !== null && String(fields.pan_number).trim() !== '') {
+    const pan = String(fields.pan_number).trim().toUpperCase();
+    if (!PAN_REGEX.test(pan)) {
+      const err = new Error('Invalid PAN format. Expected 10-character PAN (e.g. ABCDE1234F).');
+      err.statusCode = 400;
+      throw err;
+    }
+    fields.pan_number = pan;
+  }
+  const isExempt = fields.gst_exempt === true || fields.gst_exempt === 'true' || fields.gst_exempt === 1;
+  if (!isExempt && fields.gstin !== undefined && fields.gstin !== null && String(fields.gstin).trim() !== '') {
+    const gst = String(fields.gstin).trim().toUpperCase();
+    if (!GSTIN_REGEX.test(gst)) {
+      const err = new Error('Invalid 15-character GSTIN format (e.g. 27ABCDE1234F1Z5).');
+      err.statusCode = 400;
+      throw err;
+    }
+    fields.gstin = gst;
+  }
+  if (fields.bank_ifsc !== undefined && fields.bank_ifsc !== null && String(fields.bank_ifsc).trim() !== '') {
+    const ifsc = String(fields.bank_ifsc).trim().toUpperCase();
+    if (!IFSC_REGEX.test(ifsc)) {
+      const err = new Error('Invalid 11-character Bank IFSC code (e.g. SBIN0001234).');
+      err.statusCode = 400;
+      throw err;
+    }
+    fields.bank_ifsc = ifsc;
+  }
+};
 
 export const providerDefaultInclude = [
   {
@@ -32,11 +260,12 @@ export const providerDefaultInclude = [
   {
     model: ServiceCategory,
     as: 'category',
-    attributes: ['serviceCategoryId', 'serviceCategoryName', 'serviceCategoryImage'],
+    attributes: ['serviceCategoryId', 'serviceCategoryName', 'serviceCategoryImage', 'kyc_configured'],
   },
 ];
 
 export const getOrCreateProviderProfile = async (userId) => {
+  await ensureProviderKycSchemaReady();
   let profile = await ServiceProviderProfile.findOne({
     where: { user_id: userId, is_deleted: false },
     include: providerDefaultInclude,
@@ -44,6 +273,26 @@ export const getOrCreateProviderProfile = async (userId) => {
 
   if (!profile) {
     const user = await User.findOne({ where: { userId, is_deleted: false } });
+    const defaultAddr = await UserAddress.findOne({
+      where: { user_id: userId, is_deleted: false, is_active: true },
+      order: [['is_default', 'DESC'], ['id', 'DESC']],
+    }).catch(() => null);
+
+    const initialArea = {
+      city: defaultAddr?.city || '',
+      state_id: defaultAddr?.state_id || null,
+      district_id: defaultAddr?.district_id || null,
+      city_id: defaultAddr?.city_id || null,
+      locality_id: defaultAddr?.locality_id || null,
+      pincode_id: defaultAddr?.pincode_id || null,
+      localities: defaultAddr?.locality ? [defaultAddr.locality] : [],
+      pincodes: defaultAddr?.pincode ? [defaultAddr.pincode] : [],
+      radiusKm: 10,
+      centerLatitude: defaultAddr?.latitude != null ? Number(defaultAddr.latitude) : (user?.latitude != null ? Number(user.latitude) : null),
+      centerLongitude: defaultAddr?.longitude != null ? Number(defaultAddr.longitude) : (user?.longitude != null ? Number(user.longitude) : null),
+      coverageAreas: [],
+    };
+
     profile = await ServiceProviderProfile.create({
       user_id: userId,
       business_name: user ? user.userName : 'Service Professional',
@@ -55,14 +304,7 @@ export const getOrCreateProviderProfile = async (userId) => {
       is_verified: false,
       verification_status: 'underReview',
       languages: [],
-      service_area: {
-        city: 'Patna',
-        localities: ['Kankarbagh', 'Boring Road', 'Bailey Road'],
-        pincodes: ['800020', '800001', '800014'],
-        radiusKm: 15,
-        centerLatitude: 25.5941,
-        centerLongitude: 85.1376,
-      },
+      service_area: initialArea,
       availability: {
         weeklySchedule: [
           { dayName: 'Monday', weekday: 1, isWorking: true, startTime: '09:00', endTime: '18:00' },
@@ -91,9 +333,15 @@ export const getOrCreateProviderProfile = async (userId) => {
 
 export const formatProviderProfileResponse = async (profile) => {
   if (!profile) return null;
-  const docCount = await ProviderDocument.count({
+  await ensureProviderKycSchemaReady();
+  const docRows = await ProviderDocument.findAll({
     where: { provider_id: profile.id, is_deleted: false },
+    order: [['created_at', 'DESC']],
   });
+  const formattedDocs = docRows.map(formatProviderDocumentRow);
+  const verifiedDocs = formattedDocs.filter((d) => String(d.status).toLowerCase() === 'verified').length;
+  const pendingDocs = formattedDocs.filter((d) => ['under_review', 'pending', 'pending_review'].includes(String(d.status).toLowerCase())).length;
+  const rejectedDocs = formattedDocs.filter((d) => String(d.status).toLowerCase() === 'rejected').length;
 
   const plain = profile.toJSON ? profile.toJSON() : { ...profile };
 
@@ -110,6 +358,7 @@ export const formatProviderProfileResponse = async (profile) => {
     notifReviews: true,
     notifPayouts: true,
   };
+  const effectiveRejectionReason = plain.rejection_reason || plain.remark || null;
 
   const normalizedProvider = {
     id: plain.id,
@@ -118,22 +367,41 @@ export const formatProviderProfileResponse = async (profile) => {
     profilePhoto,
     trade,
     categoryId: plain.service_category_id,
+    providerType: plain.provider_type || 'Independent Professional',
+    hourlyRate: plain.hourly_rate != null ? Number(plain.hourly_rate) : null,
     isVerified: Boolean(plain.is_verified),
     verificationStatus: plain.verification_status,
+    rejectionReason: effectiveRejectionReason,
     businessName: plain.business_name || '',
     serviceArea: plain.service_area,
     experience: plain.experience || '',
     languages: Array.isArray(plain.languages) ? plain.languages : [],
     phone: plain.user?.phone || '',
     email: plain.user?.email || '',
+    panNumber: plain.pan_number || null,
+    gstin: plain.gstin || null,
+    gstExempt: plain.gst_exempt !== undefined ? Boolean(plain.gst_exempt) : true,
+    legalEntityType: plain.legal_entity_type || 'individual',
+    govIdType: plain.gov_id_type || null,
+    govIdNumber: plain.gov_id_number || null,
+    bankAccountName: plain.bank_account_name || null,
+    bankName: plain.bank_name || null,
+    bankAccountNumber: plain.bank_account_number || null,
+    bankIfsc: plain.bank_ifsc || null,
+    upiId: plain.upi_id || null,
+    submittedAt: plain.submitted_at || null,
+    reviewedAt: plain.reviewed_at || null,
+    termsAccepted: Boolean(plain.terms_accepted),
     autoAcceptBookings,
     emergencyDispatch,
     vacationMode,
     notificationPreferences,
+    documents_list: formattedDocs,
   };
 
   return {
     ...plain,
+    rejection_reason: effectiveRejectionReason,
     auto_accept_bookings: autoAcceptBookings,
     autoAcceptBookings,
     priority_emergency_dispatch: emergencyDispatch,
@@ -149,18 +417,39 @@ export const formatProviderProfileResponse = async (profile) => {
     },
     fullName: providerName,
     avatarUrl: profilePhoto,
+    panNumber: plain.pan_number || null,
+    gstExempt: plain.gst_exempt !== undefined ? Boolean(plain.gst_exempt) : true,
+    legalEntityType: plain.legal_entity_type || 'individual',
+    govIdType: plain.gov_id_type || null,
+    govIdNumber: plain.gov_id_number || null,
+    bankAccountName: plain.bank_account_name || null,
+    bankName: plain.bank_name || null,
+    bankAccountNumber: plain.bank_account_number || null,
+    bankIfsc: plain.bank_ifsc || null,
+    upiId: plain.upi_id || null,
+    termsAccepted: Boolean(plain.terms_accepted),
     provider: normalizedProvider,
     kyc: {
       status: plain.verification_status,
       isVerified: Boolean(plain.is_verified),
+      rejectionReason: effectiveRejectionReason,
+      submittedAt: plain.submitted_at || null,
+      reviewedAt: plain.reviewed_at || null,
+      totalDocs: formattedDocs.length,
+      verifiedDocs,
+      pendingDocs,
+      rejectedDocs,
     },
     documents: {
-      count: docCount,
+      count: formattedDocs.length,
+      items: formattedDocs,
     },
+    documents_list: formattedDocs,
   };
 };
 
 export const updateMyProfile = async (userId, updateData) => {
+  await ensureProviderKycSchemaReady();
   const profile = await getOrCreateProviderProfile(userId);
   const { fullName, ...profileFields } = updateData;
 
@@ -183,12 +472,39 @@ export const updateMyProfile = async (userId, updateData) => {
 
   delete profileFields.is_verified;
   delete profileFields.verification_status;
-  delete profileFields.service_category_id;
-  delete profileFields.category_id;
-  if (profileFields.businessName !== undefined) {
-    if (profileFields.business_name === undefined) profileFields.business_name = profileFields.businessName;
-    delete profileFields.businessName;
+
+  // Map camelCase aliases to snake_case columns cleanly
+  const aliasMap = {
+    businessName: 'business_name',
+    category_id: 'service_category_id',
+    hourlyRate: 'hourly_rate',
+    serviceArea: 'service_area',
+    panNumber: 'pan_number',
+    gstExempt: 'gst_exempt',
+    legalEntityType: 'legal_entity_type',
+    govIdType: 'gov_id_type',
+    govIdNumber: 'gov_id_number',
+    bankAccountName: 'bank_account_name',
+    bankName: 'bank_name',
+    bankAccountNumber: 'bank_account_number',
+    bankIfsc: 'bank_ifsc',
+    upiId: 'upi_id',
+    termsAccepted: 'terms_accepted',
+  };
+  for (const [camel, snake] of Object.entries(aliasMap)) {
+    if (profileFields[camel] !== undefined) {
+      if (profileFields[snake] === undefined) {
+        profileFields[snake] = profileFields[camel];
+      }
+      delete profileFields[camel];
+    }
   }
+
+  // Only allow selecting/updating category if profile isn't already verified (onboarding/resubmission flow)
+  if (profileFields.service_category_id !== undefined && profile.is_verified) {
+    delete profileFields.service_category_id;
+  }
+
   if (profileFields.experience !== undefined && profileFields.experience !== null) {
     profileFields.experience = String(profileFields.experience);
   }
@@ -208,6 +524,14 @@ export const updateMyProfile = async (userId, updateData) => {
     profileFields.notification_preferences = profileFields.notificationPreferences;
     delete profileFields.notificationPreferences;
   }
+  if (profileFields.terms_accepted === true && !profile.terms_accepted_at) {
+    profileFields.terms_accepted_at = new Date();
+  }
+  if (profileFields.gst_exempt === true) {
+    profileFields.gstin = null;
+  }
+
+  validateTaxAndBankFields(profileFields);
 
   if (Object.keys(profileFields).length > 0) {
     await profile.update({ ...profileFields, updatedAt: new Date() });
@@ -221,9 +545,82 @@ export const getMyServiceArea = async (userId) => {
   return profile.service_area || null;
 };
 
-export const updateMyServiceArea = async (userId, areaData) => {
+export const updateMyServiceArea = async (userId, areaData = {}) => {
   const profile = await getOrCreateProviderProfile(userId);
-  await profile.update({ service_area: areaData, updatedAt: new Date() });
+  const existingArea = typeof profile.service_area === 'string'
+    ? (() => { try { return JSON.parse(profile.service_area); } catch (_) { return {}; } })()
+    : (profile.service_area || {});
+
+  const locInfo = await businessCoverageService.resolveLocationNames({
+    state_id: areaData.state_id,
+    district_id: areaData.district_id,
+    city_id: areaData.city_id,
+    locality_id: areaData.locality_id,
+    pincode_id: areaData.pincode_id,
+    city: areaData.city ?? existingArea.city,
+    pincode: Array.isArray(areaData.pincodes) && areaData.pincodes.length > 0 ? areaData.pincodes[0] : null,
+    origin_latitude: areaData.centerLatitude ?? areaData.center_latitude ?? areaData.latitude ?? existingArea.centerLatitude,
+    origin_longitude: areaData.centerLongitude ?? areaData.center_longitude ?? areaData.longitude ?? existingArea.centerLongitude,
+  }).catch(() => ({}));
+
+  const rawRadius = areaData.resolved_radius_km ?? areaData.custom_radius_km ?? areaData.radiusKm ?? areaData.radius_km ?? existingArea.radiusKm ?? 10;
+  const parsedRadius = Number(rawRadius);
+  const effectiveRadius = Number.isFinite(parsedRadius) && parsedRadius >= 0.5 && parsedRadius <= 150 ? parsedRadius : 10;
+
+  const incomingAreas = Array.isArray(areaData.coverageAreas)
+    ? areaData.coverageAreas
+    : (Array.isArray(areaData.coverage_areas) ? areaData.coverage_areas : (Array.isArray(existingArea.coverageAreas) ? existingArea.coverageAreas : []));
+
+  const normalizedCoverageAreas = [];
+  for (let i = 0; i < incomingAreas.length; i++) {
+    const a = incomingAreas[i];
+    if (!a || typeof a !== 'object') continue;
+    const areaLoc = await businessCoverageService.resolveLocationNames({
+      state_id: a.state_id ?? areaData.state_id,
+      district_id: a.district_id ?? areaData.district_id,
+      city_id: a.city_id ?? areaData.city_id ?? locInfo.city_id,
+      locality_id: a.locality_id,
+      pincode_id: a.pincode_id,
+      city: a.city_name ?? a.city ?? areaData.city ?? locInfo.city_name,
+      locality: a.locality_name ?? a.locality ?? a.area_name,
+      pincode: a.pincode,
+      origin_latitude: a.origin_latitude ?? locInfo.latitude,
+      origin_longitude: a.origin_longitude ?? locInfo.longitude,
+    }).catch(() => ({}));
+
+    const aRadiusRaw = a.resolved_radius_km ?? a.custom_radius_km ?? a.radius_km ?? effectiveRadius;
+    const aRadiusParsed = Number(aRadiusRaw);
+    normalizedCoverageAreas.push({
+      ...a,
+      city_id: a.city_id ?? areaLoc.city_id ?? null,
+      locality_id: a.locality_id ?? areaLoc.locality_id ?? null,
+      pincode_id: a.pincode_id ?? areaLoc.pincode_id ?? null,
+      origin_latitude: a.origin_latitude ?? areaLoc.latitude ?? null,
+      origin_longitude: a.origin_longitude ?? areaLoc.longitude ?? null,
+      resolved_radius_km: (Number.isFinite(aRadiusParsed) && aRadiusParsed >= 0.5 && aRadiusParsed <= 150) ? aRadiusParsed : effectiveRadius,
+    });
+  }
+
+  const normalizedServiceArea = {
+    city: (areaData.city ?? locInfo.city_name ?? existingArea.city ?? '').toString().trim(),
+    state_id: areaData.state_id ?? locInfo.state_id ?? existingArea.state_id ?? null,
+    district_id: areaData.district_id ?? locInfo.district_id ?? existingArea.district_id ?? null,
+    city_id: areaData.city_id ?? locInfo.city_id ?? existingArea.city_id ?? null,
+    locality_id: areaData.locality_id ?? locInfo.locality_id ?? existingArea.locality_id ?? null,
+    pincode_id: areaData.pincode_id ?? locInfo.pincode_id ?? existingArea.pincode_id ?? null,
+    localities: Array.isArray(areaData.localities) ? areaData.localities : (existingArea.localities || []),
+    pincodes: Array.isArray(areaData.pincodes) ? areaData.pincodes : (existingArea.pincodes || []),
+    radiusKm: effectiveRadius,
+    centerLatitude: (areaData.centerLatitude ?? locInfo.latitude ?? existingArea.centerLatitude) != null
+      ? Number(areaData.centerLatitude ?? locInfo.latitude ?? existingArea.centerLatitude)
+      : null,
+    centerLongitude: (areaData.centerLongitude ?? locInfo.longitude ?? existingArea.centerLongitude) != null
+      ? Number(areaData.centerLongitude ?? locInfo.longitude ?? existingArea.centerLongitude)
+      : null,
+    coverageAreas: normalizedCoverageAreas,
+  };
+
+  await profile.update({ service_area: normalizedServiceArea, updatedAt: new Date() });
   return profile.service_area;
 };
 
@@ -308,27 +705,93 @@ export const getMyEarnings = async (userId) => {
   };
 };
 
-export const getAllProfiles = async ({ category_id, is_verified, is_online, search, page = 1, limit = 20 } = {}) => {
+export const getAllProfiles = async ({
+  category_id,
+  is_verified,
+  is_online,
+  verification_status,
+  search,
+  page = 1,
+  limit = 20,
+} = {}) => {
+  await ensureProviderKycSchemaReady();
   const where = { is_deleted: false };
   if (category_id) where.service_category_id = category_id;
-  if (is_verified !== undefined) where.is_verified = is_verified;
-  if (is_online !== undefined) where.is_online = is_online;
-  if (search) {
+  if (is_verified !== undefined && is_verified !== '') {
+    where.is_verified = is_verified === true || is_verified === 'true' || is_verified === 1 || is_verified === '1';
+  }
+  if (is_online !== undefined && is_online !== '') {
+    where.is_online = is_online === true || is_online === 'true' || is_online === 1 || is_online === '1';
+  }
+  if (verification_status && verification_status !== 'all') {
+    const statusFilter = String(verification_status).trim();
+    if (statusFilter === 'pending') {
+      where.verification_status = { [Op.in]: ['underReview', 'under_review', 'pending', 'notSubmitted'] };
+    } else if (statusFilter === 'underReview' || statusFilter === 'under_review') {
+      where.verification_status = { [Op.in]: ['underReview', 'under_review', 'pending'] };
+    } else if (statusFilter === 'actionRequired' || statusFilter === 'action_required') {
+      where.verification_status = { [Op.in]: ['actionRequired', 'action_required'] };
+    } else {
+      where.verification_status = statusFilter;
+    }
+  }
+  if (search && String(search).trim() !== '') {
+    const q = String(search).trim();
+    const matchingUsers = await User.findAll({
+      where: {
+        is_deleted: false,
+        [Op.or]: [
+          { userName: { [Op.like]: `%${q}%` } },
+          { phone: { [Op.like]: `%${q}%` } },
+          { email: { [Op.like]: `%${q}%` } },
+        ],
+      },
+      attributes: ['userId'],
+    });
+    const matchingUserIds = matchingUsers.map((u) => u.userId).filter(Boolean);
     where[Op.or] = [
-      { business_name: { [Op.like]: `%${search}%` } },
-      { description: { [Op.like]: `%${search}%` } },
+      { business_name: { [Op.like]: `%${q}%` } },
+      { description: { [Op.like]: `%${q}%` } },
+      { pan_number: { [Op.like]: `%${q}%` } },
+      { gstin: { [Op.like]: `%${q}%` } },
+      ...(matchingUserIds.length > 0 ? [{ user_id: { [Op.in]: matchingUserIds } }] : []),
     ];
   }
 
-  const offset = (Number(page) - 1) * Number(limit);
+  const safePage = Math.max(1, Number(page) || 1);
+  const safeLimit = Math.max(1, Number(limit) || 20);
+  const offset = (safePage - 1) * safeLimit;
+  const orderClause = verification_status !== undefined
+    ? [['submitted_at', 'DESC'], ['created_at', 'DESC']]
+    : [['rating', 'DESC'], ['created_at', 'DESC']];
 
-  return await ServiceProviderProfile.findAndCountAll({
+  const result = await ServiceProviderProfile.findAndCountAll({
     where,
     include: providerDefaultInclude,
-    order: [['rating', 'DESC'], ['created_at', 'DESC']],
-    limit: Number(limit),
+    order: orderClause,
+    limit: safeLimit,
     offset,
   });
+
+  const providerIds = result.rows.map((r) => r.id).filter(Boolean);
+  if (providerIds.length > 0) {
+    const docs = await ProviderDocument.findAll({
+      where: { provider_id: { [Op.in]: providerIds }, is_deleted: false },
+      order: [['created_at', 'DESC']],
+    });
+    const docsByProvider = new Map();
+    for (const d of docs) {
+      const formatted = formatProviderDocumentRow(d);
+      const pid = Number(formatted.provider_id);
+      if (!docsByProvider.has(pid)) docsByProvider.set(pid, []);
+      docsByProvider.get(pid).push(formatted);
+    }
+    for (const row of result.rows) {
+      row.setDataValue('documents', docsByProvider.get(Number(row.id)) || []);
+    }
+  }
+
+  return result;
 };
 
 export const getProfileById = async (id) => {
@@ -415,7 +878,9 @@ export const verifyProfile = async (id, { is_verified, verification_status, rema
   await profile.update({
     is_verified,
     verification_status,
-    remark: remarks || profile.remark,
+    rejection_reason: is_verified ? null : (remarks || profile.rejection_reason || null),
+    reviewed_by: adminUserId || null,
+    reviewed_at: new Date(),
     updated_by: adminUserId,
     updatedAt: new Date(),
   });
@@ -454,20 +919,19 @@ export const verifyProfile = async (id, { is_verified, verification_status, rema
 // â”€â”€ Provider Documents (KYC) Services â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 export const getMyDocuments = async (userId) => {
+  await ensureProviderKycSchemaReady();
   const profile = await getOrCreateProviderProfile(userId);
-  return await ProviderDocument.findAll({
+  const docs = await ProviderDocument.findAll({
     where: { provider_id: profile.id, is_deleted: false },
-    attributes: [
-      'id', 'provider_id', 'user_id', 'document_type', 'title',
-      'file_url', 'file_type', 'file_size', 'status',
-      'rejection_reason', 'verified_at', 'created_at', 'updatedAt'
-    ],
     order: [['created_at', 'DESC']],
   });
+  return docs.map(formatProviderDocumentRow);
 };
 
 export const uploadMyDocument = async (userId, arg2, arg3 = {}) => {
-  let file, body;
+  await ensureProviderKycSchemaReady();
+  let file;
+  let body;
   if (arg2 && (arg2.mimetype || arg2.size || arg2.path || arg2.buffer)) {
     file = arg2;
     body = arg3 || {};
@@ -478,10 +942,25 @@ export const uploadMyDocument = async (userId, arg2, arg3 = {}) => {
   const profile = await getOrCreateProviderProfile(userId);
   const fileUrl = getImageUrl(null, file, 'provider-documents');
 
-  let docTypeId = (body.document_type_id || body.documentTypeId) ? parseInt(body.document_type_id || body.documentTypeId, 10) : null;
-  let docTypeCode = (body.document_type || body.documentType) ? String(body.document_type || body.documentType).trim().toLowerCase() : null;
+  const docTypeId = (body.document_type_id || body.documentTypeId) ? parseInt(body.document_type_id || body.documentTypeId, 10) : null;
+  const docTypeCode = (body.document_type || body.documentType) ? String(body.document_type || body.documentType).trim().toLowerCase() : null;
+  const rawDocCode = body.doc_code || body.docCode || null;
+  const resolvedDocCode = rawDocCode && String(rawDocCode).trim() !== ''
+    ? String(rawDocCode).trim().toUpperCase()
+    : null;
+  const resolvedLayer = body.layer === 'common' || (resolvedDocCode && resolvedDocCode.startsWith('PROVIDER_'))
+    ? 'common'
+    : 'category';
 
   // Validate against database master kyc_document_types
+  const CORE_KYC_CODES = new Set([
+    'identity_proof',
+    'trade_license',
+    'skill_certificate',
+    'address_proof',
+    'experience_letter',
+    'other',
+  ]);
   let masterDocType = null;
   if (docTypeId) {
     masterDocType = await KycDocumentType.findOne({
@@ -492,12 +971,22 @@ export const uploadMyDocument = async (userId, arg2, arg3 = {}) => {
       where: { code: docTypeCode, is_deleted: false, is_active: true },
     });
     if (!masterDocType) {
+      // Auto-heal core standard document types if deactivated accidentally
+      if (CORE_KYC_CODES.has(docTypeCode)) {
+        const coreRec = await KycDocumentType.findOne({ where: { code: docTypeCode, is_deleted: false } });
+        if (coreRec) {
+          await coreRec.update({ is_active: true, updatedAt: new Date() });
+          masterDocType = coreRec;
+        }
+      }
+    }
+    if (!masterDocType) {
       // Normalize common client doc codes (e.g. DOC-AADHAAR, DOC-PAN, trade, etc.)
-      let normalized = 'other';
+      let normalized = null;
       const clean = docTypeCode.toLowerCase();
       if (clean.includes('aadhaar') || clean.includes('pan') || clean.includes('identity') || clean.includes('id_proof') || clean.includes('govt')) {
         normalized = 'identity_proof';
-      } else if (clean.includes('trade') || clean.includes('license') || clean.includes('contractor')) {
+      } else if (clean.includes('trade') || clean.includes('license') || clean.includes('contractor') || clean.includes('gst') || clean.includes('inc')) {
         normalized = 'trade_license';
       } else if (clean.includes('skill') || clean.includes('cert') || clean.includes('qualification') || clean.includes('diploma') || clean.includes('degree')) {
         normalized = 'skill_certificate';
@@ -505,20 +994,25 @@ export const uploadMyDocument = async (userId, arg2, arg3 = {}) => {
         normalized = 'address_proof';
       } else if (clean.includes('exp') || clean.includes('work') || clean.includes('reference')) {
         normalized = 'experience_letter';
+      } else if (clean === 'other' || clean.includes('bank') || clean.includes('cheque') || clean.includes('insurance') || clean.includes('vehicle')) {
+        normalized = 'other';
       }
-      masterDocType = await KycDocumentType.findOne({
-        where: { code: normalized, is_deleted: false, is_active: true },
-      });
+      if (normalized) {
+        masterDocType = await KycDocumentType.findOne({
+          where: { code: normalized, is_deleted: false, is_active: true },
+        });
+        if (!masterDocType && CORE_KYC_CODES.has(normalized)) {
+          const coreRec = await KycDocumentType.findOne({ where: { code: normalized, is_deleted: false } });
+          if (coreRec) {
+            await coreRec.update({ is_active: true, updatedAt: new Date() });
+            masterDocType = coreRec;
+          }
+        }
+      }
     }
   } else {
     masterDocType = await KycDocumentType.findOne({
       where: { code: 'other', is_deleted: false, is_active: true },
-    });
-  }
-
-  if (!masterDocType) {
-    masterDocType = await KycDocumentType.findOne({
-      where: { is_deleted: false, is_active: true },
     });
   }
 
@@ -536,8 +1030,12 @@ export const uploadMyDocument = async (userId, arg2, arg3 = {}) => {
   }
 
   const effectiveDocNumber = (body.document_number || body.documentNumber) ? String(body.document_number || body.documentNumber).trim() : null;
-  const effectiveExpiry = body.expiry_date || body.expiryDate || null;
-  const effectiveIssue = body.issue_date || body.issueDate || null;
+  const effectiveExpiry = (body.expiry_date || body.expiryDate) ? (body.expiry_date || body.expiryDate) : null;
+  const effectiveIssue = (body.issue_date || body.issueDate) ? (body.issue_date || body.issueDate) : null;
+  const issuingAuthority = (body.issuing_authority || body.issuingAuthority) ? String(body.issuing_authority || body.issuingAuthority).trim() : null;
+  const replaceDocumentId = (body.replace_document_id || body.replaceDocumentId) ? parseInt(body.replace_document_id || body.replaceDocumentId, 10) : null;
+  const allowMultiple = body.allow_multiple === true || body.allow_multiple === 'true';
+  const explicitReplace = body.replace === true || body.replace === 'true';
 
   if (masterDocType.requires_expiry) {
     if (!effectiveExpiry) {
@@ -555,27 +1053,61 @@ export const uploadMyDocument = async (userId, arg2, arg3 = {}) => {
     }
   }
 
+  const effectiveFileName = (body.file_name || body.fileName)
+    ? String(body.file_name || body.fileName).trim()
+    : (file.originalname || (fileUrl ? path.basename(String(fileUrl)) : null));
+  const docMetadata = {};
+  if (issuingAuthority) docMetadata.issuing_authority = issuingAuthority;
+  if (replaceDocumentId) docMetadata.replaced_document_id = replaceDocumentId;
+
   const doc = await ProviderDocument.create({
     provider_id: profile.id,
     user_id: userId,
     document_type: masterDocType.code,
     document_type_id: masterDocType.id,
-    title: body.title || file.originalname || masterDocType.name,
+    doc_code: resolvedDocCode,
+    layer: resolvedLayer,
+    title: (body.title && String(body.title).trim() !== '') ? String(body.title).trim() : (effectiveFileName || masterDocType.name),
     document_number: effectiveDocNumber,
     expiry_date: effectiveExpiry,
     issue_date: effectiveIssue,
     file_url: fileUrl,
-    file_type: file.mimetype,
-    file_size: file.size,
+    file_name: effectiveFileName,
+    mime_type: file.mimetype || null,
+    file_type: file.mimetype || null,
+    file_size: file.size || null,
     status: 'under_review',
+    metadata: Object.keys(docMetadata).length > 0 ? docMetadata : null,
     created_by: userId,
   });
 
-  if (profile.verification_status === 'notSubmitted' || profile.verification_status === 'actionRequired') {
-    await profile.update({ verification_status: 'underReview', updatedAt: new Date() });
+  // Soft-delete superseded document cleanly on replace (single active row per slot)
+  if (!allowMultiple) {
+    const replaceWhere = replaceDocumentId
+      ? { id: replaceDocumentId, provider_id: profile.id, is_deleted: false }
+      : resolvedDocCode
+        ? { provider_id: profile.id, doc_code: resolvedDocCode, is_deleted: false, id: { [Op.ne]: doc.id } }
+        : explicitReplace
+          ? { provider_id: profile.id, document_type_id: masterDocType.id, is_deleted: false, id: { [Op.ne]: doc.id } }
+          : null;
+    if (replaceWhere) {
+      await ProviderDocument.update(
+        { is_deleted: true, updated_by: userId, updatedAt: new Date() },
+        { where: replaceWhere }
+      );
+    }
   }
 
-  return doc;
+  if (['notSubmitted', 'actionRequired', 'rejected', 'pending'].includes(profile.verification_status)) {
+    await profile.update({
+      verification_status: 'underReview',
+      submitted_at: new Date(),
+      rejection_reason: null,
+      updatedAt: new Date(),
+    });
+  }
+
+  return formatProviderDocumentRow(doc);
 };
 
 export const deleteMyDocument = async (userId, documentId) => {
@@ -590,15 +1122,18 @@ export const deleteMyDocument = async (userId, documentId) => {
 };
 
 export const verifyProviderDocument = async (documentId, { status, rejection_reason }, adminUserId) => {
+  await ensureProviderKycSchemaReady();
   const doc = await ProviderDocument.findOne({
     where: { id: documentId, is_deleted: false },
   });
   if (!doc) return null;
 
   const previousStatus = doc.status;
+  const cleanReason = status === 'verified' ? null : (rejection_reason || null);
   await doc.update({
     status,
-    rejection_reason: rejection_reason || null,
+    rejection_reason: cleanReason,
+    admin_remark: cleanReason,
     verified_by: adminUserId,
     verified_at: new Date(),
     updated_by: adminUserId,
@@ -621,31 +1156,130 @@ export const verifyProviderDocument = async (documentId, { status, rejection_rea
     type: 'document_verification',
     title: status === 'verified' ? 'Document Verified' : 'Document Rejected',
     message: status === 'verified'
-      ? `Your document (${doc.document_type}) has been approved.`
-      : `Your document (${doc.document_type}) was rejected.${rejection_reason ? ' Reason: ' + rejection_reason : ''}`,
+      ? `Your document (${doc.title || doc.document_type}) has been approved.`
+      : `Your document (${doc.title || doc.document_type}) was rejected.${rejection_reason ? ' Reason: ' + rejection_reason : ''}`,
     data: { target: 'provider_document', documentId: doc.id, status },
     preferenceKey: 'booking_requests',
     sendPush: true,
   });
 
-  return doc;
+  return formatProviderDocumentRow(doc);
 };
 
+const evaluateDocChecklistItem = (meta, doc, isMandatory, requiresExpiry, allowedMimeTypes, extra = {}) => {
+  let uploadStatus = 'not_uploaded';
+  let reviewStatus = 'not_uploaded';
+  let isSatisfied = false;
+  let isExpired = false;
 
-export const getRequiredDocuments = async (userId) => {
+  if (doc) {
+    uploadStatus = 'uploaded';
+    reviewStatus = doc.status;
+    if (doc.expiry_date) {
+      const todayStr = new Date().toISOString().split('T')[0];
+      const expStr = new Date(doc.expiry_date).toISOString().split('T')[0];
+      if (expStr < todayStr) {
+        isExpired = true;
+        reviewStatus = 'expired';
+      }
+    }
+    if (doc.status === 'verified' && !isExpired) {
+      isSatisfied = true;
+    }
+  }
+
+  const formattedDoc = doc ? formatProviderDocumentRow(doc) : null;
+
+  return {
+    ...extra,
+    doc_code: meta.doc_code,
+    code: meta.code,
+    name: meta.name || meta.title,
+    title: meta.title || meta.name,
+    description: meta.description || meta.help_text || null,
+    help_text: meta.help_text || meta.description || null,
+    layer: meta.layer || 'category',
+    is_mandatory: isMandatory,
+    requires_expiry: Boolean(requiresExpiry),
+    needs_number: Boolean(meta.needs_number),
+    number_label: meta.number_label || null,
+    number_placeholder: meta.number_placeholder || null,
+    number_regex: meta.number_regex || null,
+    requires_file: meta.requires_file !== undefined ? Boolean(meta.requires_file) : true,
+    allowed_mime_types: allowedMimeTypes || null,
+    upload_status: uploadStatus,
+    review_status: reviewStatus,
+    status: reviewStatus,
+    is_satisfied: isSatisfied,
+    is_expired: isExpired,
+    document_id: formattedDoc ? formattedDoc.id : null,
+    file_url: formattedDoc ? formattedDoc.file_url : null,
+    file_name: formattedDoc ? formattedDoc.file_name : null,
+    mime_type: formattedDoc ? formattedDoc.mime_type : null,
+    file_size: formattedDoc ? formattedDoc.file_size : null,
+    document_number: formattedDoc ? formattedDoc.document_number : null,
+    expiry_date: formattedDoc ? formattedDoc.expiry_date : null,
+    issue_date: formattedDoc ? formattedDoc.issue_date : null,
+    rejection_reason: formattedDoc ? formattedDoc.rejection_reason : null,
+    admin_remark: formattedDoc ? formattedDoc.admin_remark : null,
+    verified_at: formattedDoc ? formattedDoc.verified_at : null,
+    updatedAt: formattedDoc ? formattedDoc.updatedAt : null,
+  };
+};
+
+export const getRequiredDocuments = async (userId, options = {}) => {
+  await ensureProviderKycSchemaReady();
   const profile = await getOrCreateProviderProfile(userId);
-  if (!profile.service_category_id) {
+  const effectiveCategoryId = options?.categoryId
+    ? parseInt(options.categoryId, 10)
+    : profile.service_category_id;
+  const effectiveProviderType = options?.providerType || profile.provider_type;
+
+  // Fetch provider's active uploaded documents
+  const documents = await ProviderDocument.findAll({
+    where: { provider_id: profile.id, is_deleted: false },
+    order: [['created_at', 'DESC']],
+  });
+
+  // Build Layer 1 Common Provider KYC checklist
+  const commonDocuments = PROVIDER_COMMON_KYC_RULES.map((rule) => {
+    const exactMatch = documents.find(
+      (d) => d.doc_code && String(d.doc_code).toUpperCase() === rule.doc_code
+    );
+    let fallbackMatch = null;
+    if (!exactMatch && rule.doc_code === 'PROVIDER_GOV_ID') {
+      fallbackMatch = documents.find(
+        (d) => !d.doc_code && d.document_type === 'identity_proof'
+      );
+    } else if (!exactMatch && rule.doc_code === 'PROVIDER_ADDRESS') {
+      fallbackMatch = documents.find(
+        (d) => !d.doc_code && d.document_type === 'address_proof'
+      );
+    }
+    const matched = exactMatch || fallbackMatch || null;
+    return evaluateDocChecklistItem(
+      rule,
+      matched,
+      rule.is_mandatory,
+      rule.requires_expiry,
+      ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'],
+      { requirement_id: null, document_type_id: matched?.document_type_id || null }
+    );
+  });
+
+  if (!effectiveCategoryId || isNaN(effectiveCategoryId)) {
     return {
       is_configured: false,
       configuration_message: 'Provider has not registered a trade category yet.',
       category: null,
       summary: { total: 0, mandatory: 0, satisfied_mandatory: 0, pending: 0, rejected: 0, is_kyc_complete: false },
+      common_documents: commonDocuments,
       checklist: [],
     };
   }
 
   const category = await ServiceCategory.findOne({
-    where: { serviceCategoryId: profile.service_category_id, is_deleted: false },
+    where: { serviceCategoryId: effectiveCategoryId, is_deleted: false },
   });
 
   if (!category) {
@@ -654,6 +1288,7 @@ export const getRequiredDocuments = async (userId) => {
       configuration_message: 'Category assigned to provider not found.',
       category: null,
       summary: { total: 0, mandatory: 0, satisfied_mandatory: 0, pending: 0, rejected: 0, is_kyc_complete: false },
+      common_documents: commonDocuments,
       checklist: [],
     };
   }
@@ -661,25 +1296,17 @@ export const getRequiredDocuments = async (userId) => {
   // Fetch active requirements for this category
   const requirements = await CategoryDocumentRequirement.findAll({
     where: {
-      service_category_id: profile.service_category_id,
+      service_category_id: effectiveCategoryId,
       is_active: true,
       is_deleted: false,
       [Op.or]: [
         { applicable_provider_type: null },
-        { applicable_provider_type: profile.provider_type },
+        { applicable_provider_type: effectiveProviderType },
       ],
     },
     include: [{ model: KycDocumentType, as: 'documentType', where: { is_deleted: false } }],
     order: [['is_mandatory', 'DESC'], ['id', 'ASC']],
   });
-
-  // Fetch provider's active uploaded documents
-  const documents = await ProviderDocument.findAll({
-    where: { provider_id: profile.id, is_deleted: false },
-    order: [['created_at', 'DESC']],
-  });
-
-  const today = new Date().toISOString().split('T')[0];
 
   let mandatoryCount = 0;
   let satisfiedMandatoryCount = 0;
@@ -690,61 +1317,44 @@ export const getRequiredDocuments = async (userId) => {
     const docType = req.documentType;
     if (req.is_mandatory) mandatoryCount++;
 
+    const ruleMeta = deriveCategoryRuleMeta(docType);
     const matchingDocs = documents.filter(
-      (d) => (d.document_type_id && Number(d.document_type_id) === Number(docType.id)) ||
-             (d.document_type && d.document_type === docType.code)
+      (d) =>
+        (d.doc_code && String(d.doc_code).toUpperCase() === ruleMeta.doc_code) ||
+        (d.document_type_id && Number(d.document_type_id) === Number(docType.id)) ||
+        (d.document_type && d.document_type === docType.code)
     );
 
     const doc = matchingDocs[0] || null;
 
-    let uploadStatus = 'not_uploaded';
-    let reviewStatus = 'not_uploaded';
-    let isSatisfied = false;
-    let isExpired = false;
+    const item = evaluateDocChecklistItem(
+      {
+        ...ruleMeta,
+        code: docType.code,
+        name: docType.name,
+        title: docType.name,
+        description: docType.description,
+        help_text: docType.description,
+        layer: 'category',
+        requires_file: true,
+      },
+      doc,
+      req.is_mandatory,
+      docType.requires_expiry,
+      docType.allowed_mime_types,
+      {
+        requirement_id: req.id,
+        document_type_id: docType.id,
+      }
+    );
 
     if (doc) {
-      uploadStatus = 'uploaded';
-      reviewStatus = doc.status;
       if (doc.status === 'under_review') pendingCount++;
       if (doc.status === 'rejected') rejectedCount++;
-
-      if (doc.expiry_date) {
-        const todayStr = new Date().toISOString().split('T')[0];
-        const expStr = new Date(doc.expiry_date).toISOString().split('T')[0];
-        if (expStr < todayStr) {
-          isExpired = true;
-          reviewStatus = 'expired';
-        }
-      }
-
-      if (doc.status === 'verified' && !isExpired) {
-        isSatisfied = true;
-        if (req.is_mandatory) satisfiedMandatoryCount++;
-      }
+      if (item.is_satisfied && req.is_mandatory) satisfiedMandatoryCount++;
     }
 
-    return {
-      requirement_id: req.id,
-      document_type_id: docType.id,
-      code: docType.code,
-      name: docType.name,
-      description: docType.description,
-      is_mandatory: req.is_mandatory,
-      requires_expiry: docType.requires_expiry,
-      allowed_mime_types: docType.allowed_mime_types,
-      upload_status: uploadStatus,
-      review_status: reviewStatus,
-      is_satisfied: isSatisfied,
-      is_expired: isExpired,
-      document_id: doc ? doc.id : null,
-      file_url: doc ? doc.file_url : null,
-      document_number: doc ? doc.document_number : null,
-      expiry_date: doc ? doc.expiry_date : null,
-      issue_date: doc ? doc.issue_date : null,
-      rejection_reason: doc ? doc.rejection_reason : null,
-      verified_at: doc ? doc.verified_at : null,
-      updatedAt: doc ? doc.updatedAt : null,
-    };
+    return item;
   });
 
   const isConfigured = Boolean(category.kyc_configured);
@@ -768,11 +1378,47 @@ export const getRequiredDocuments = async (userId) => {
       rejected: rejectedCount,
       is_kyc_complete: isKycComplete,
     },
+    common_documents: commonDocuments,
     checklist,
   };
 };
 
+export const resubmitMyDocuments = async (userId, payload = {}) => {
+  await ensureProviderKycSchemaReady();
+  let profile = await getOrCreateProviderProfile(userId);
+
+  if (payload && typeof payload === 'object' && Object.keys(payload).length > 0) {
+    profile = await updateMyProfile(userId, payload);
+  }
+
+  const previousStatus = profile.verification_status;
+  await profile.update({
+    verification_status: 'underReview',
+    is_verified: false,
+    submitted_at: new Date(),
+    rejection_reason: null,
+    updated_by: userId,
+    updatedAt: new Date(),
+  });
+
+  await audit({
+    actorId: userId,
+    action: 'PROVIDER_KYC_RESUBMITTED',
+    targetType: 'service_provider_profile',
+    targetId: profile.id,
+    before: { verification_status: previousStatus },
+    after: { verification_status: 'underReview' },
+  });
+
+  const refreshed = await getOrCreateProviderProfile(userId);
+  return {
+    profile: await formatProviderProfileResponse(refreshed),
+    requirements: await getRequiredDocuments(userId),
+  };
+};
+
 export const getProviderDocumentsForAdmin = async (providerId) => {
+  await ensureProviderKycSchemaReady();
   const profile = await ServiceProviderProfile.findOne({
     where: { id: providerId, is_deleted: false },
     include: providerDefaultInclude,
@@ -792,6 +1438,27 @@ export const getProviderDocumentsForAdmin = async (providerId) => {
   });
 
   const check = profile.user_id ? await getRequiredDocuments(profile.user_id) : null;
+  const checklist = Array.isArray(check?.checklist) ? check.checklist : [];
+  const mandatoryReqs = check?.summary?.mandatory ?? 0;
+  const mandatorySatisfied = check?.summary?.satisfied_mandatory ?? 0;
+  const totalReqs = check?.summary?.total ?? 0;
+  const expiredCount = checklist.filter((c) => c.is_expired || c.review_status === 'expired').length;
+
+  const resolvedCategory = check?.category || (
+    profile.service_category_id
+      ? {
+          id: profile.service_category_id,
+          name: profile.category?.serviceCategoryName || 'General Trade',
+          kyc_configured: Boolean(profile.category?.kyc_configured),
+        }
+      : {
+          id: 0,
+          name: 'Unassigned Category',
+          kyc_configured: false,
+        }
+  );
+
+  const plainProfile = profile.toJSON ? profile.toJSON() : { ...profile };
 
   return {
     provider: {
@@ -799,14 +1466,49 @@ export const getProviderDocumentsForAdmin = async (providerId) => {
       user_id: profile.user_id,
       business_name: profile.business_name,
       provider_type: profile.provider_type,
+      experience: profile.experience || null,
+      hourly_rate: profile.hourly_rate != null ? Number(profile.hourly_rate) : null,
+      rating: profile.rating != null ? Number(profile.rating) : 0,
+      completed_jobs_count: profile.completed_jobs_count || 0,
+      service_area: profile.service_area || null,
       is_verified: profile.is_verified,
       verification_status: profile.verification_status,
+      rejection_reason: profile.rejection_reason || null,
+      remark: profile.remark || null,
+      submitted_at: profile.submitted_at || null,
+      reviewed_at: profile.reviewed_at || null,
+      pan_number: profile.pan_number || null,
+      gstin: profile.gstin || null,
+      gst_exempt: Boolean(profile.gst_exempt),
+      legal_entity_type: profile.legal_entity_type || 'individual',
+      gov_id_type: profile.gov_id_type || null,
+      gov_id_number: profile.gov_id_number || null,
+      bank_account_name: profile.bank_account_name || null,
+      bank_name: profile.bank_name || null,
+      bank_account_number: profile.bank_account_number || null,
+      bank_ifsc: profile.bank_ifsc || null,
+      upi_id: profile.upi_id || null,
       category_id: profile.service_category_id,
       category_name: profile.category?.serviceCategoryName || null,
+      user: plainProfile.user || null,
+      category: plainProfile.category || null,
     },
-    documents: docs.map((d) => d.toJSON()),
+    category: resolvedCategory,
+    compliance: {
+      total_requirements: totalReqs,
+      mandatory_requirements: mandatoryReqs,
+      optional_requirements: Math.max(0, totalReqs - mandatoryReqs),
+      mandatory_satisfied: mandatorySatisfied,
+      is_fully_compliant: Boolean(check?.summary?.is_kyc_complete),
+      missing_mandatory_count: Math.max(0, mandatoryReqs - mandatorySatisfied),
+      unverified_uploaded_count: check?.summary?.pending ?? 0,
+      rejected_count: check?.summary?.rejected ?? 0,
+      expired_count: expiredCount,
+    },
+    documents: docs.map(formatProviderDocumentRow),
     requirements_summary: check?.summary || null,
-    checklist: check?.checklist || [],
+    common_documents: check?.common_documents || [],
+    checklist,
   };
 };
 

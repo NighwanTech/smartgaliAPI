@@ -1,4 +1,4 @@
-﻿import { DataTypes } from 'sequelize';
+import { DataTypes } from 'sequelize';
 import sequelize from '../../config/db.js';
 import { commonFields } from '../../utils/commonFields.js';
 import User from '../user/user.model.js';
@@ -149,6 +149,77 @@ const ServiceProviderProfile = sequelize.define('ServiceProviderProfile', {
   vacation_mode: {
     type: DataTypes.BOOLEAN,
     defaultValue: false,
+  },
+  pan_number: {
+    type: DataTypes.STRING(20),
+    allowNull: true,
+  },
+  gstin: {
+    type: DataTypes.STRING(20),
+    allowNull: true,
+  },
+  gst_exempt: {
+    type: DataTypes.BOOLEAN,
+    allowNull: false,
+    defaultValue: true,
+  },
+  legal_entity_type: {
+    type: DataTypes.STRING(50),
+    allowNull: false,
+    defaultValue: 'individual',
+  },
+  gov_id_type: {
+    type: DataTypes.STRING(50),
+    allowNull: true,
+  },
+  gov_id_number: {
+    type: DataTypes.STRING(100),
+    allowNull: true,
+  },
+  bank_account_name: {
+    type: DataTypes.STRING(150),
+    allowNull: true,
+  },
+  bank_name: {
+    type: DataTypes.STRING(150),
+    allowNull: true,
+  },
+  bank_account_number: {
+    type: DataTypes.STRING(40),
+    allowNull: true,
+  },
+  bank_ifsc: {
+    type: DataTypes.STRING(20),
+    allowNull: true,
+  },
+  upi_id: {
+    type: DataTypes.STRING(100),
+    allowNull: true,
+  },
+  rejection_reason: {
+    type: DataTypes.TEXT,
+    allowNull: true,
+  },
+  submitted_at: {
+    type: DataTypes.DATE,
+    allowNull: true,
+  },
+  reviewed_by: {
+    type: DataTypes.BIGINT,
+    allowNull: true,
+  },
+  reviewed_at: {
+    type: DataTypes.DATE,
+    allowNull: true,
+  },
+  terms_accepted: {
+    type: DataTypes.BOOLEAN,
+    allowNull: false,
+    defaultValue: false,
+  },
+  terms_accepted_at: {
+    type: DataTypes.DATE,
+    allowNull: true,
   },
   notification_preferences: {
     type: DataTypes.TEXT,

@@ -30,7 +30,10 @@ export const getProviderRequests = async (req, res, next) => {
   try {
     const userId = req.user?.id || req.user?.userId;
     const requests = await serviceBookingService.getProviderBookings(userId, { isRequestsOnly: true });
-    return successResponse(res, 200, 'Provider booking requests fetched successfully', requests);
+    const sanitized = requests
+      .map((item) => sanitizeBookingForParty(item, req.user))
+      .filter(Boolean);
+    return successResponse(res, 200, 'Provider booking requests fetched successfully', sanitized);
   } catch (error) {
     next(error);
   }
@@ -40,7 +43,10 @@ export const getProviderBookings = async (req, res, next) => {
   try {
     const userId = req.user?.id || req.user?.userId;
     const bookings = await serviceBookingService.getProviderBookings(userId, { statusFilter: req.query.status });
-    return successResponse(res, 200, 'Provider bookings fetched successfully', bookings);
+    const sanitized = bookings
+      .map((item) => sanitizeBookingForParty(item, req.user))
+      .filter(Boolean);
+    return successResponse(res, 200, 'Provider bookings fetched successfully', sanitized);
   } catch (error) {
     next(error);
   }

@@ -1,4 +1,4 @@
-﻿import express from 'express';
+import express from 'express';
 import * as serviceProviderProfileController from './service_provider_profile.controller.js';
 import { authenticate, optionalAuthenticate, requireGlobalAdmin } from '../../middleware/auth.middleware.js';
 import { validateBody } from '../../middleware/validation.middleware.js';
@@ -75,6 +75,7 @@ router.get('/me/earnings', authenticate, serviceProviderProfileController.getMyE
 router.get('/me/required-documents', authenticate, serviceProviderProfileController.getMyRequiredDocuments);
 router.get('/me/documents', authenticate, serviceProviderProfileController.getMyDocuments);
 router.post('/me/documents', authenticate, extractUploadedDoc, validateBody(uploadProviderDocumentSchema), serviceProviderProfileController.uploadMyDocument);
+router.put('/me/documents/resubmit', authenticate, serviceProviderProfileController.resubmitMyDocuments);
 router.delete('/me/documents/:documentId', authenticate, serviceProviderProfileController.deleteMyDocument);
 router.get('/documents/:documentId/file', authenticate, serviceProviderProfileController.getProviderDocumentFile);
 

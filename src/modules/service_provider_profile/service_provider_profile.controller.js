@@ -111,6 +111,16 @@ export const uploadMyDocument = async (req, res, next) => {
   }
 };
 
+export const resubmitMyDocuments = async (req, res, next) => {
+  try {
+    const userId = req.user?.id || req.user?.userId;
+    const result = await serviceProviderProfileService.resubmitMyDocuments(userId, req.body);
+    return successResponse(res, 200, 'Provider KYC documents resubmitted for review', result);
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const deleteMyDocument = async (req, res, next) => {
   try {
     const userId = req.user?.id || req.user?.userId;
@@ -245,7 +255,10 @@ export const verifyProfile = async (req, res, next) => {
 export const getMyRequiredDocuments = async (req, res, next) => {
   try {
     const userId = req.user?.id || req.user?.userId;
-    const result = await serviceProviderProfileService.getRequiredDocuments(userId);
+    const result = await serviceProviderProfileService.getRequiredDocuments(userId, {
+      categoryId: req.query?.category_id || req.query?.categoryId,
+      providerType: req.query?.provider_type || req.query?.providerType,
+    });
     return successResponse(res, 200, 'Provider required documents checklist fetched successfully', result);
   } catch (error) {
     next(error);

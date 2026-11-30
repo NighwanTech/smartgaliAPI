@@ -11,8 +11,14 @@ export const uploadBusinessMedia = async (req, res) => {
       return errorResponse(res, 400, 'No image file uploaded.');
     }
     const imageUrl = getImageUrl(req, req.file, 'business');
+    const host = req.get('host');
+    const localUrl = host
+      ? `${req.protocol}://${host}/uploads/business/${req.file.filename}`
+      : imageUrl;
     return successResponse(res, 201, 'Business media uploaded successfully.', {
       url: imageUrl,
+      localUrl,
+      mediaType: req.body?.mediaType || req.body?.media_type || null,
       filename: req.file.filename,
       size: req.file.size,
       mimetype: req.file.mimetype,

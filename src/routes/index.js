@@ -46,6 +46,7 @@ import societyWorkerRoutes from '../modules/society_worker/society_worker.routes
 import mediaFileRoutes from '../modules/media_file/media_file.routes.js';
 import postRoutes from '../modules/post/post.routes.js';
 import feedRoutes from '../modules/feed/feed.routes.js';
+import homeRoutes from '../modules/home/home.routes.js';
 import postLikeRoutes from '../modules/post_like/post_like.routes.js';
 import postCommentRoutes from '../modules/post_comment/post_comment.routes.js';
 import postShareRoutes from '../modules/post_share/post_share.routes.js';
@@ -153,6 +154,7 @@ router.use('/society-worker', societyWorkerRoutes);
 router.use('/media-file', mediaFileRoutes);
 router.use('/post', postRoutes);
 router.use('/feed', feedRoutes);
+router.use('/home', homeRoutes);
 router.use('/post-like', postLikeRoutes);
 router.use('/post-comment', postCommentRoutes);
 router.use('/post-share', postShareRoutes);

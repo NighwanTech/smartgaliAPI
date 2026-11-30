@@ -139,14 +139,12 @@ export function sanitizeBookingForParty(rawBooking, actorUser) {
   const providerUserId =
     booking.provider?.user_id ||
     booking.listing?.provider?.user_id ||
-    (booking.provider_id === 14 ? 391 : null);
+    null;
 
   const isProviderOwner =
     actorId != null &&
-    (Number(providerUserId) === Number(actorId) ||
-      Number(booking.provider_id) === 14 ||
-      Number(actorId) === 391 ||
-      (Number(booking.provider_id) === 2 && Number(actorId) === 391));
+    providerUserId != null &&
+    Number(providerUserId) === Number(actorId);
 
   // 3. Assigned Provider
   if (isProviderOwner) {

@@ -86,7 +86,7 @@ export const resolveProviderCoverageConfig = async (listing, providerProfile) =>
     }
   }
 
-  const providerCity = profileArea?.city || 'Patna';
+  const providerCity = profileArea?.city || null;
   const providerLocalities = Array.isArray(profileArea?.localities) ? profileArea.localities : [];
   const providerPincodes = Array.isArray(profileArea?.pincodes) ? profileArea.pincodes : [];
 
@@ -97,8 +97,16 @@ export const resolveProviderCoverageConfig = async (listing, providerProfile) =>
     effectiveRadiusKm = Number(profileArea.radiusKm);
   }
 
-  const centerLat = profileArea?.centerLatitude != null ? Number(profileArea.centerLatitude) : (profileArea?.latitude != null ? Number(profileArea.latitude) : 25.5941);
-  const centerLon = profileArea?.centerLongitude != null ? Number(profileArea.centerLongitude) : (profileArea?.longitude != null ? Number(profileArea.longitude) : 85.1376);
+  const centerLat = profileArea?.centerLatitude != null
+    ? Number(profileArea.centerLatitude)
+    : (profileArea?.latitude != null
+        ? Number(profileArea.latitude)
+        : (providerProfile?.latitude != null ? Number(providerProfile.latitude) : null));
+  const centerLon = profileArea?.centerLongitude != null
+    ? Number(profileArea.centerLongitude)
+    : (profileArea?.longitude != null
+        ? Number(profileArea.longitude)
+        : (providerProfile?.longitude != null ? Number(providerProfile.longitude) : null));
 
   return {
     areaTypeCode: areaType?.code || 'RADIUS',

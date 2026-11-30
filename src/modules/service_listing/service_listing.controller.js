@@ -28,7 +28,13 @@ export const getAllListings = async (req, res, next) => {
     const isAdmin = isGlobalAdminUser(req.user);
     // Public projection for guest and resident users
     const items = isAdmin ? result.rows : result.rows.map(toPublicServiceListing);
-    return successResponse(res, 200, 'Service listings fetched successfully', items);
+    return successResponse(res, 200, 'Service listings fetched successfully', items, {
+      total: result.total,
+      count: result.count,
+      page: result.page,
+      limit: result.limit,
+      totalPages: result.totalPages,
+    });
   } catch (error) {
     next(error);
   }
@@ -179,7 +185,7 @@ export const calculatePrice = async (req, res, next) => {
 export const uploadListingMedia = async (req, res, next) => {
   try {
     const file = req.file || (req.files?.photo?.[0]) || (req.files?.image?.[0]) || (req.files?.file?.[0]);
-    const media = await serviceListingService.uploadServiceListingMedia(req.params.id, req.user, file, req.body);
+    const media = await serviceListingService.uploadServiceListingMedia(req.params.id, req.user, file, req.body, req);
     return successResponse(res, 201, 'Portfolio photo uploaded successfully', media);
   } catch (error) {
     if (error.statusCode === 403 || (error.message && error.message.startsWith('Forbidden'))) {

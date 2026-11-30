@@ -131,7 +131,7 @@ export const safeFolder = (folderName) => {
  * This ensures you don't need to change any of the routes using this middleware.
  */
 
-export const uploadImage = (folderName = 'general') => {
+export const uploadImage = (folderName = 'general', maxBytes = 5 * 1024 * 1024) => {
   const folder = safeFolder(folderName);
   const storage = multer.diskStorage({
     destination: (req, file, cb) => {
@@ -168,7 +168,7 @@ export const uploadImage = (folderName = 'general') => {
   return multer({
     storage,
     fileFilter,
-    limits: { fileSize: 5 * 1024 * 1024 } // 5 MB file size limit
+    limits: { fileSize: maxBytes }
   });
 };
 

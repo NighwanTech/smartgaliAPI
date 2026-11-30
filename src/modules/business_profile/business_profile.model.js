@@ -57,7 +57,7 @@ const BusinessProfile = sequelize.define(
       allowNull: true,
     },
     bannerUrl: {
-      type: DataTypes.STRING(255),
+      type: DataTypes.STRING(500),
       allowNull: true,
     },
     operatingHours: {

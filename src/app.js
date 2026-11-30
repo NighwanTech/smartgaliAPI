@@ -130,7 +130,7 @@ app.use('/uploads/business-documents', secureBusinessDocuments);
 // UPLOADS_PATH must point to persistent storage in production.
 app.use('/uploads', express.static(env.uploadsPath, {
   dotfiles: 'deny',
-  fallthrough: false,
+  fallthrough: !env.isProduction,
   index: false,
   maxAge: env.isProduction ? '1d' : 0,
   setHeaders: (res, filePath) => {
@@ -144,9 +144,47 @@ app.use('/uploads', express.static(env.uploadsPath, {
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Content-Disposition', `inline; filename="${path.basename(filePath)}"`);
   },
 }));
+
+// In local dev mode, seamlessly proxy missing public /uploads/* files from canonical live media origin
+if (!env.isProduction) {
+  app.use('/uploads', async (req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    const cleanRel = (req.path || '').replace(/^\/+/, '');
+    if (!cleanRel || cleanRel.includes('..') || cleanRel.startsWith('business-documents/') || cleanRel.startsWith('provider-documents/')) {
+      return res.status(404).json({ success: false, message: 'Media file not found' });
+    }
+    try {
+      const origin = (env.publicMediaOrigin || '').replace(/\/+$/, '');
+      if (!origin || /localhost|127\.0\.0\.1/.test(origin)) {
+        return res.status(404).json({ success: false, message: 'Media file not found' });
+      }
+      const remoteUrl = `${origin}/uploads/${cleanRel}`;
+      const upstream = await fetch(remoteUrl, { method: req.method });
+      if (!upstream.ok) {
+        return res.status(404).json({ success: false, message: 'Media file not found' });
+      }
+      const reqOrigin = req.headers?.origin;
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin || '*');
+      if (reqOrigin) res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      const contentType = upstream.headers.get('content-type');
+      if (contentType) res.setHeader('Content-Type', contentType);
+      if (req.method === 'HEAD') {
+        const len = upstream.headers.get('content-length');
+        if (len) res.setHeader('Content-Length', len);
+        return res.status(200).end();
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      return res.status(200).send(buf);
+    } catch (_) {
+      return res.status(404).json({ success: false, message: 'Media file not found' });
+    }
+  });
+}
 
 // Health Check Route (Stops Render's 404 logs on GET /)
 app.get('/', (req, res) => {

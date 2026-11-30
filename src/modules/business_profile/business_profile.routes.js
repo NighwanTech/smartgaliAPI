@@ -33,7 +33,7 @@ const loadSocietyAccessContext = async (req, res, next) => {
   }
 };
 
-const businessMediaFields = uploadImage('business').fields([
+const businessMediaFields = uploadImage('business', 10 * 1024 * 1024).fields([
   { name: 'image', maxCount: 1 },
   { name: 'file', maxCount: 1 },
   { name: 'logo', maxCount: 1 },

@@ -1184,7 +1184,7 @@ const PUBLIC_PRODUCT_ATTRIBUTES = [
   'primary_image', 'images', 'video_url', 'attributes',
   'mrp', 'selling_price', 'discount_type', 'discount_value',
   'gst_slab', 'tax_inclusive', 'track_inventory', 'available_quantity',
-  'stock_status', 'allow_backorder', 'has_variants', 'variants',
+  'low_stock_threshold', 'stock_status', 'allow_backorder', 'has_variants', 'variants',
   'home_delivery', 'store_pickup', 'delivery_charge', 'free_delivery_above',
   'min_order_quantity', 'max_order_quantity', 'prep_time_minutes', 'delivery_time_minutes',
   'packaging_charge', 'cash_on_delivery', 'delivery_coverage',
@@ -1195,6 +1195,287 @@ const PUBLIC_PRODUCT_ATTRIBUTES = [
   'care_instructions', 'status', 'approval_status', 'created_at',
 ];
 
+const toBoolQuery = (val) => val === true || val === 'true' || val === '1' || val === 1;
+
+const getEffectiveProductDisplayPrice = (plain) => {
+  const selling = Number(plain?.selling_price || 0);
+  const offer = plain?.offer_price != null ? Number(plain.offer_price) : null;
+  if (offer != null && Number.isFinite(offer) && offer > 0 && offer < selling) {
+    return offer;
+  }
+  return selling;
+};
+
+const getEffectiveProductStrikePrice = (plain) => {
+  const effective = getEffectiveProductDisplayPrice(plain);
+  const mrp = Number(plain?.mrp || 0);
+  const selling = Number(plain?.selling_price || 0);
+  const highest = Math.max(mrp, selling);
+  return highest > effective ? highest : null;
+};
+
+const getProductDiscountPercent = (plain) => {
+  const effective = getEffectiveProductDisplayPrice(plain);
+  const strike = getEffectiveProductStrikePrice(plain);
+  if (!strike || strike <= 0 || effective >= strike) return 0;
+  return Math.round(((strike - effective) / strike) * 100);
+};
+
+const extractDietaryType = (plain) => {
+  const attrs = plain?.attributes && typeof plain.attributes === 'object' ? plain.attributes : {};
+  const candidateKeys = ['dietary', 'diet_type', 'food_type', 'veg_non_veg', 'preference', 'is_veg'];
+  for (const k of candidateKeys) {
+    const raw = attrs[k] ?? attrs[k.toUpperCase()];
+    if (raw == null) continue;
+    if (raw === true) return 'veg';
+    if (raw === false) return 'non_veg';
+    const text = String(raw).trim().toLowerCase();
+    if (!text) continue;
+    if (text.includes('non-veg') || text.includes('non_veg') || text.includes('non veg') || text === 'egg') {
+      return 'non_veg';
+    }
+    if (text.includes('veg')) return 'veg';
+  }
+  const tags = Array.isArray(plain?.tags) ? plain.tags.map((t) => String(t).toLowerCase()) : [];
+  if (tags.some((t) => t === 'non-veg' || t === 'non_veg' || t === 'nonveg')) return 'non_veg';
+  if (tags.some((t) => t === 'veg' || t === 'vegetarian')) return 'veg';
+  return null;
+};
+
+const isProductInStock = (plain) =>
+  plain?.track_inventory === false ||
+  plain?.allow_backorder === true ||
+  plain?.stock_status === 'in_stock' ||
+  plain?.stock_status === 'low_stock' ||
+  Number(plain?.available_quantity || 0) > 0;
+
+const parseJsonArraySafe = (raw) => {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+};
+
+const getLowestBulkTierPrice = (plain) => {
+  const tiers = parseJsonArraySafe(plain?.bulk_pricing);
+  if (tiers.length === 0) return null;
+  const base = getEffectiveProductDisplayPrice(plain);
+  let lowest = null;
+  for (const tier of tiers) {
+    if (!tier || typeof tier !== 'object') continue;
+    const fixed = Number(tier.fixed_price ?? tier.fixedPrice ?? 0);
+    const pct = Number(tier.discount_percent ?? tier.discountPercent ?? 0);
+    let candidate = null;
+    if (Number.isFinite(fixed) && fixed > 0) {
+      candidate = fixed;
+    } else if (Number.isFinite(pct) && pct > 0 && base > 0) {
+      candidate = Number((base * (1 - pct / 100)).toFixed(2));
+    }
+    if (candidate != null && candidate > 0 && candidate < base && (lowest == null || candidate < lowest)) {
+      lowest = candidate;
+    }
+  }
+  return lowest;
+};
+
+const matchesPublicStoreSearch = (plain, searchQuery) => {
+  const tokens = String(searchQuery || '')
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return { matched: true, score: 0 };
+
+  const tags = parseJsonArraySafe(plain.tags).join(' ');
+  const keywords = parseJsonArraySafe(plain.search_keywords).join(' ');
+  const attrs =
+    plain.attributes && typeof plain.attributes === 'object'
+      ? Object.entries(plain.attributes)
+          .map(([k, v]) => `${k} ${v}`)
+          .join(' ')
+      : '';
+  const variantText = Array.isArray(plain.variants)
+    ? plain.variants.map((v) => `${v?.name || ''} ${v?.value || ''} ${v?.sku || ''}`).join(' ')
+    : '';
+
+  const nameLower = String(plain.name || '').toLowerCase();
+  const brandLower = String(plain.brand || '').toLowerCase();
+  const haystack = [
+    nameLower,
+    brandLower,
+    String(plain.category_name || '').toLowerCase(),
+    String(plain.subcategory_name || '').toLowerCase(),
+    String(plain.sku || '').toLowerCase(),
+    String(plain.short_description || '').toLowerCase(),
+    String(plain.detailed_description || '').toLowerCase(),
+    tags.toLowerCase(),
+    keywords.toLowerCase(),
+    attrs.toLowerCase(),
+    variantText.toLowerCase(),
+  ].join(' ');
+
+  if (!tokens.every((tok) => haystack.includes(tok))) {
+    return { matched: false, score: 0 };
+  }
+
+  let score = 10;
+  const fullPhrase = tokens.join(' ');
+  if (nameLower === fullPhrase) score += 100;
+  else if (nameLower.startsWith(fullPhrase)) score += 60;
+  else if (nameLower.includes(fullPhrase)) score += 35;
+  if (brandLower.includes(fullPhrase)) score += 25;
+  if (plain.is_featured) score += 5;
+  if (plain.is_bestseller) score += 4;
+  return { matched: true, score };
+};
+
+const formatPublicStoreOffers = (campaigns = []) =>
+  campaigns.map((camp) => {
+    const groups = Array.isArray(camp.discount_groups) ? camp.discount_groups : [];
+    const primaryGroup = groups[0] || {};
+    const discountType =
+      String(primaryGroup.discount_type || camp.discount_type || '').toLowerCase() === 'flat'
+        ? 'flat'
+        : 'percentage';
+    const discountValue = Number(primaryGroup.discount_value ?? camp.discount_percent ?? 0);
+    return {
+      id: Number(camp.id),
+      business_id: Number(camp.business_id),
+      title: camp.title,
+      description: camp.description || null,
+      application_mode: camp.application_mode || 'AUTO',
+      promo_code: camp.promo_code || null,
+      campaign_scope: camp.campaign_scope || 'ENTIRE_STORE',
+      discount_type: discountType,
+      discount_percent: discountType === 'percentage' ? discountValue : null,
+      discount_value: discountValue,
+      discount: camp.discount || camp.banner_badge || null,
+      banner_badge:
+        camp.banner_badge ||
+        (discountType === 'flat' ? `₹${Math.round(discountValue)} OFF` : `${Math.round(discountValue)}% OFF`),
+      min_order_amount: Number(camp.min_order_amount || primaryGroup.min_order_amount || 0),
+      max_discount_amount: camp.max_discount_amount != null ? Number(camp.max_discount_amount) : null,
+      valid_from: camp.valid_from || null,
+      valid_to: camp.valid_to || null,
+      stackable: Boolean(camp.stackable),
+      is_active: true,
+    };
+  });
+
+const buildStoreCatalogFacets = (catalog = []) => {
+  const categoryMap = new Map();
+  const subcategoryMap = new Map();
+  const brandMap = new Map();
+  const counts = {
+    all: catalog.length,
+    physical: 0,
+    service: 0,
+    digital: 0,
+    in_stock: 0,
+    on_offer: 0,
+    featured: 0,
+    bestseller: 0,
+    deliverable: 0,
+    veg: 0,
+    non_veg: 0,
+  };
+  let minPrice = null;
+  let maxPrice = null;
+  let maxFreeDeliveryAbove = null;
+
+  for (const item of catalog) {
+    const pType = String(item.product_type || 'Physical').trim().toLowerCase();
+    if (pType === 'service') counts.service += 1;
+    else if (pType === 'digital') counts.digital += 1;
+    else counts.physical += 1;
+
+    if (isProductInStock(item)) counts.in_stock += 1;
+    if (item.has_active_offer || getProductDiscountPercent(item) > 0) counts.on_offer += 1;
+    if (item.is_featured) counts.featured += 1;
+    if (item.is_bestseller) counts.bestseller += 1;
+    if (item.is_deliverable !== false) counts.deliverable += 1;
+    if (item.dietary_type === 'veg') counts.veg += 1;
+    else if (item.dietary_type === 'non_veg') counts.non_veg += 1;
+
+    const effPrice = getEffectiveProductDisplayPrice(item);
+    if (Number.isFinite(effPrice) && effPrice > 0) {
+      if (minPrice == null || effPrice < minPrice) minPrice = effPrice;
+      if (maxPrice == null || effPrice > maxPrice) maxPrice = effPrice;
+    }
+
+    const freeAbove = item.free_delivery_above != null ? Number(item.free_delivery_above) : null;
+    if (freeAbove != null && Number.isFinite(freeAbove) && freeAbove > 0) {
+      if (maxFreeDeliveryAbove == null || freeAbove > maxFreeDeliveryAbove) {
+        maxFreeDeliveryAbove = freeAbove;
+      }
+    }
+
+    const catName = String(item.category_name || '').trim();
+    if (catName) {
+      const catKey = `${item.category_id ?? 0}::${catName.toLowerCase()}`;
+      const existing = categoryMap.get(catKey) || {
+        id: item.category_id != null ? Number(item.category_id) : null,
+        name: catName,
+        count: 0,
+        product_types: new Set(),
+      };
+      existing.count += 1;
+      existing.product_types.add(pType);
+      categoryMap.set(catKey, existing);
+    }
+
+    const subName = String(item.subcategory_name || '').trim();
+    if (subName) {
+      const subKey = `${item.subcategory_id ?? 0}::${subName.toLowerCase()}`;
+      const existing = subcategoryMap.get(subKey) || {
+        id: item.subcategory_id != null ? Number(item.subcategory_id) : null,
+        name: subName,
+        category_id: item.category_id != null ? Number(item.category_id) : null,
+        count: 0,
+        product_types: new Set(),
+      };
+      existing.count += 1;
+      existing.product_types.add(pType);
+      subcategoryMap.set(subKey, existing);
+    }
+
+    const brandName = String(item.brand || '').trim();
+    if (brandName) {
+      const bKey = brandName.toLowerCase();
+      const existing = brandMap.get(bKey) || { name: brandName, count: 0 };
+      existing.count += 1;
+      brandMap.set(bKey, existing);
+    }
+  }
+
+  return {
+    counts,
+    categories: Array.from(categoryMap.values())
+      .map((c) => ({ ...c, product_types: Array.from(c.product_types) }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
+    subcategories: Array.from(subcategoryMap.values())
+      .map((s) => ({ ...s, product_types: Array.from(s.product_types) }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
+    brands: Array.from(brandMap.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
+    product_types: [
+      { key: 'Physical', count: counts.physical },
+      { key: 'Service', count: counts.service },
+      { key: 'Digital', count: counts.digital },
+    ].filter((t) => t.count > 0),
+    price_range: {
+      min: minPrice ?? 0,
+      max: maxPrice ?? 0,
+    },
+    max_free_delivery_above: maxFreeDeliveryAbove,
+  };
+};
+
 const attachActiveOfferToProductPlain = (plain, activeCampaigns = []) => {
   const offerMatch = businessOfferService.evaluateProductAutoOffer(plain, activeCampaigns);
   if (offerMatch) {
@@ -1203,6 +1484,7 @@ const attachActiveOfferToProductPlain = (plain, activeCampaigns = []) => {
     plain.offer_discount_amount = offerMatch.discount_amount;
     plain.offer_badge = offerMatch.badge;
     plain.offer_campaign_id = offerMatch.offer_id;
+    plain.has_active_offer = true;
     if (offerMatch.variant_offers && Array.isArray(plain.variants)) {
       plain.variants = plain.variants.map((v) => {
         const vo = v && v.id != null ? offerMatch.variant_offers[String(v.id)] : null;
@@ -1217,7 +1499,15 @@ const attachActiveOfferToProductPlain = (plain, activeCampaigns = []) => {
     plain.offer_discount_amount = 0;
     plain.offer_badge = null;
     plain.offer_campaign_id = null;
+    plain.has_active_offer = false;
   }
+  plain.effective_price = getEffectiveProductDisplayPrice(plain);
+  plain.discount_percent = getProductDiscountPercent(plain);
+  plain.lowest_bulk_price = getLowestBulkTierPrice(plain);
+  plain.dietary_type = extractDietaryType(plain);
+  plain.variant_count = Array.isArray(plain.variants)
+    ? plain.variants.filter((v) => String(v?.status || 'active').toLowerCase() !== 'inactive').length
+    : 0;
   return plain;
 };
 
@@ -1265,6 +1555,128 @@ const sanitizePublicProduct = (productInstance, shopEval, queryLoc, activeCampai
   return plain;
 };
 
+const filterStoreCatalogItems = (catalog = [], query = {}) => {
+  const searchQuery = String(query.search ?? query.q ?? '').trim();
+  const rawType = String(query.product_type ?? query.productType ?? '').trim().toLowerCase();
+  const catId = query.category_id != null && query.category_id !== '' ? Number(query.category_id) : null;
+  const subId = query.subcategory_id != null && query.subcategory_id !== '' ? Number(query.subcategory_id) : null;
+  const subName = String(query.subcategory_name ?? query.subcategoryName ?? '').trim().toLowerCase();
+  const brandFilter = String(query.brand ?? '').trim();
+  const allowedBrands = brandFilter
+    ? new Set(brandFilter.split(',').map((b) => b.trim().toLowerCase()).filter(Boolean))
+    : null;
+  const stockStatusFilter = String(query.stock_status ?? '').trim().toLowerCase();
+  const inStockOnly = toBoolQuery(query.in_stock_only) || toBoolQuery(query.inStockOnly);
+  const onOfferOnly = toBoolQuery(query.on_offer) || toBoolQuery(query.has_offer);
+  const featuredOnly = toBoolQuery(query.featured) || toBoolQuery(query.is_featured);
+  const bestsellerOnly = toBoolQuery(query.bestseller) || toBoolQuery(query.is_bestseller);
+  const homeDeliveryOnly = toBoolQuery(query.home_delivery);
+  const storePickupOnly = toBoolQuery(query.store_pickup);
+  const codOnly = toBoolQuery(query.cod) || toBoolQuery(query.cash_on_delivery);
+  const rawDietary = String(query.dietary ?? '').trim().toLowerCase().replace('-', '_');
+  const minPrice = query.min_price != null && query.min_price !== '' ? Number(query.min_price) : null;
+  const maxPrice = query.max_price != null && query.max_price !== '' ? Number(query.max_price) : null;
+  const filterUndeliverable = toBoolQuery(query.filter_undeliverable);
+
+  const out = [];
+  for (const rawItem of catalog) {
+    const item = { ...rawItem };
+    const pType = String(item.product_type || 'Physical').trim().toLowerCase();
+    if (rawType && rawType !== 'all') {
+      if (rawType === 'products' || rawType === 'goods' || rawType === 'retail') {
+        if (pType === 'service') continue;
+      } else if (rawType === 'services' || rawType === 'service') {
+        if (pType !== 'service') continue;
+      } else if (pType !== rawType) {
+        continue;
+      }
+    }
+
+    if (catId != null && Number.isFinite(catId) && Number(item.category_id) !== catId) continue;
+    if (subId != null && Number.isFinite(subId) && Number(item.subcategory_id) !== subId) continue;
+    if (subName && String(item.subcategory_name || '').trim().toLowerCase() !== subName) continue;
+    if (allowedBrands && !allowedBrands.has(String(item.brand || '').trim().toLowerCase())) continue;
+
+    if (inStockOnly && !isProductInStock(item)) continue;
+    if (stockStatusFilter && stockStatusFilter !== 'all' && String(item.stock_status || '').toLowerCase() !== stockStatusFilter) {
+      continue;
+    }
+    if (onOfferOnly && !(item.has_active_offer || getProductDiscountPercent(item) > 0)) continue;
+    if (featuredOnly && !item.is_featured) continue;
+    if (bestsellerOnly && !item.is_bestseller) continue;
+    if (homeDeliveryOnly && item.home_delivery === false) continue;
+    if (storePickupOnly && item.store_pickup === false) continue;
+    if (codOnly && item.cash_on_delivery === false) continue;
+    if (rawDietary && item.dietary_type !== rawDietary) continue;
+    if (filterUndeliverable && item.is_deliverable === false) continue;
+
+    const effPrice = getEffectiveProductDisplayPrice(item);
+    if (minPrice != null && Number.isFinite(minPrice) && effPrice < minPrice) continue;
+    if (maxPrice != null && Number.isFinite(maxPrice) && effPrice > maxPrice) continue;
+
+    if (searchQuery) {
+      const m = matchesPublicStoreSearch(item, searchQuery);
+      if (!m.matched) continue;
+      item._searchScore = m.score;
+    }
+    out.push(item);
+  }
+  return out;
+};
+
+const sortStoreCatalogItems = (items = [], sortParam = '', hasSearch = false) => {
+  const mode = String(sortParam || (hasSearch ? 'relevance' : 'featured')).trim().toLowerCase();
+  const copy = [...items];
+  copy.sort((a, b) => {
+    if (hasSearch && (mode === 'relevance' || mode === 'featured' || mode === 'recommended')) {
+      const sDiff = Number(b._searchScore || 0) - Number(a._searchScore || 0);
+      if (sDiff !== 0) return sDiff;
+    }
+
+    if (mode === 'price_asc') {
+      const pDiff = getEffectiveProductDisplayPrice(a) - getEffectiveProductDisplayPrice(b);
+      if (pDiff !== 0) return pDiff;
+    } else if (mode === 'price_desc') {
+      const pDiff = getEffectiveProductDisplayPrice(b) - getEffectiveProductDisplayPrice(a);
+      if (pDiff !== 0) return pDiff;
+    } else if (mode === 'discount') {
+      const dDiff = getProductDiscountPercent(b) - getProductDiscountPercent(a);
+      if (dDiff !== 0) return dDiff;
+    } else if (mode === 'bestseller') {
+      const bDiff = (b.is_bestseller ? 1 : 0) - (a.is_bestseller ? 1 : 0);
+      if (bDiff !== 0) return bDiff;
+    } else if (mode === 'newest') {
+      const tDiff = new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime();
+      if (tDiff !== 0) return tDiff;
+    } else if (mode === 'fastest') {
+      const etaA = Number(a.prep_time_minutes || 30) + Number(a.delivery_time_minutes || 60);
+      const etaB = Number(b.prep_time_minutes || 30) + Number(b.delivery_time_minutes || 60);
+      if (etaA !== etaB) return etaA - etaB;
+    }
+
+    const stockA = isProductInStock(a) ? 0 : 1;
+    const stockB = isProductInStock(b) ? 0 : 1;
+    if (stockA !== stockB) return stockA - stockB;
+
+    const delivA = a.is_deliverable === false ? 1 : 0;
+    const delivB = b.is_deliverable === false ? 1 : 0;
+    if (delivA !== delivB) return delivA - delivB;
+
+    const featDiff = (b.is_featured ? 1 : 0) - (a.is_featured ? 1 : 0);
+    if (featDiff !== 0) return featDiff;
+
+    const bestDiff = (b.is_bestseller ? 1 : 0) - (a.is_bestseller ? 1 : 0);
+    if (bestDiff !== 0) return bestDiff;
+
+    const offerDiff = (b.has_active_offer ? 1 : 0) - (a.has_active_offer ? 1 : 0);
+    if (offerDiff !== 0) return offerDiff;
+
+    return new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime();
+  });
+
+  return copy.map(({ _searchScore, ...clean }) => clean);
+};
+
 export const getPublicProductsByBusiness = async (businessId, query = {}) => {
   const where = {
     business_id: businessId,
@@ -1273,53 +1685,72 @@ export const getPublicProductsByBusiness = async (businessId, query = {}) => {
     is_deleted: false,
   };
 
-  if (query.category_id) {
-    where.category_id = query.category_id;
-  }
-
-  if (query.search) {
-    const s = `%${query.search.trim()}%`;
-    where[Op.or] = [
-      { name: { [Op.like]: s } },
-      { brand: { [Op.like]: s } },
-    ];
-  }
-
-  const products = await BusinessProduct.findAll({
-    where,
-    attributes: PUBLIC_PRODUCT_ATTRIBUTES,
-    order: [['is_featured', 'DESC'], ['created_at', 'DESC']],
-  });
-
   const queryLoc = businessCoverageService.parseLocationQuery(query);
+  const [products, shop, campaignsMap] = await Promise.all([
+    BusinessProduct.findAll({
+      where,
+      attributes: PUBLIC_PRODUCT_ATTRIBUTES,
+      order: [['is_featured', 'DESC'], ['created_at', 'DESC']],
+    }),
+    queryLoc.hasLocationFilter
+      ? BusinessProfile.findOne({
+          where: { id: businessId, is_deleted: false },
+          include: [
+            { model: BusinessCoverageArea, as: 'coverageAreas', where: { is_deleted: false, is_active: true }, required: false },
+            { model: SocietyBusinessAccess, as: 'societyAccesses', where: { is_deleted: false }, required: false },
+          ],
+        })
+      : Promise.resolve(null),
+    businessOfferService.getActiveEvaluableCampaignsMap([businessId]),
+  ]);
+
   let shopEval = null;
-  if (queryLoc.hasLocationFilter) {
-    const shop = await BusinessProfile.findOne({
-      where: { id: businessId, is_deleted: false },
-      include: [
-        { model: BusinessCoverageArea, as: 'coverageAreas', where: { is_deleted: false, is_active: true }, required: false },
-        { model: SocietyBusinessAccess, as: 'societyAccesses', where: { is_deleted: false }, required: false },
-      ],
-    });
-    if (shop) {
-      const shopPlain = shop.toJSON();
-      shopEval = businessCoverageService.evaluateBusinessMatch(
-        shopPlain,
-        shopPlain.coverageAreas || [],
-        shopPlain.societyAccesses || [],
-        queryLoc
-      );
-    }
+  if (shop) {
+    const shopPlain = shop.toJSON();
+    shopEval = businessCoverageService.evaluateBusinessMatch(
+      shopPlain,
+      shopPlain.coverageAreas || [],
+      shopPlain.societyAccesses || [],
+      queryLoc
+    );
   }
 
-  const campaignsMap = await businessOfferService.getActiveEvaluableCampaignsMap([businessId]);
   const activeCampaigns = campaignsMap.get(Number(businessId)) || [];
-  const mapped = products.map((p) => sanitizePublicProduct(p, shopEval, queryLoc, activeCampaigns));
+  const baseCatalog = products.map((p) => sanitizePublicProduct(p, shopEval, queryLoc, activeCampaigns));
 
-  if (query.filter_undeliverable === true || query.filter_undeliverable === 'true') {
-    return mapped.filter((item) => item.is_deliverable !== false);
+  const includeMeta = toBoolQuery(query.include_meta) || toBoolQuery(query.include_catalog_meta);
+  const hasSearch = Boolean(String(query.search ?? query.q ?? '').trim());
+  const filtered = filterStoreCatalogItems(baseCatalog, query);
+  const sorted = sortStoreCatalogItems(filtered, query.sort, hasSearch);
+
+  const hasExplicitPage = query.page != null || query.limit != null;
+  if (includeMeta) {
+    const page = Math.max(1, parseInt(query.page || 1, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(query.limit || 24, 10) || 24));
+    const start = (page - 1) * limit;
+    const paged = sorted.slice(start, start + limit);
+
+    return {
+      items: paged,
+      products: paged,
+      total: sorted.length,
+      page,
+      limit,
+      total_pages: Math.max(1, Math.ceil(sorted.length / limit)),
+      has_more: start + paged.length < sorted.length,
+      facets: buildStoreCatalogFacets(baseCatalog),
+      store_offers: formatPublicStoreOffers(activeCampaigns),
+    };
   }
-  return mapped;
+
+  if (hasExplicitPage) {
+    const page = Math.max(1, parseInt(query.page || 1, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(query.limit || 50, 10) || 50));
+    const start = (page - 1) * limit;
+    return sorted.slice(start, start + limit);
+  }
+
+  return sorted;
 };
 
 /**
@@ -1683,12 +2114,10 @@ export const getPublicProductsNearby = async (query = {}) => {
       const relDiff = Number(b.relevance_score || 0) - Number(a.relevance_score || 0);
       if (Math.abs(relDiff) > 0.01) return relDiff;
     }
-    if (sortMode === 'price_asc') return Number(a.selling_price || 0) - Number(b.selling_price || 0);
-    if (sortMode === 'price_desc') return Number(b.selling_price || 0) - Number(a.selling_price || 0);
+    if (sortMode === 'price_asc') return getEffectiveProductDisplayPrice(a) - getEffectiveProductDisplayPrice(b);
+    if (sortMode === 'price_desc') return getEffectiveProductDisplayPrice(b) - getEffectiveProductDisplayPrice(a);
     if (sortMode === 'discount') {
-      const discA = a.mrp > 0 ? (a.mrp - a.selling_price) / a.mrp : 0;
-      const discB = b.mrp > 0 ? (b.mrp - b.selling_price) / b.mrp : 0;
-      return discB - discA;
+      return getProductDiscountPercent(b) - getProductDiscountPercent(a);
     }
     if (sortMode === 'bestseller') {
       const ba = a.is_bestseller ? 1 : 0;

@@ -1281,10 +1281,14 @@ export const updateProfile = async (id, updateData) => {
       'legal_entity_type',
       'sells_branded_goods',
     ];
+    const booleanFields = new Set(['gst_exempt', 'sells_branded_goods']);
     const hasSensitiveChange = sensitiveFields.some((field) => {
       if (mapped[field] === undefined) return false;
       const oldVal = profile[field] ?? null;
       const newVal = mapped[field] ?? null;
+      if (booleanFields.has(field)) {
+        return Boolean(oldVal) !== Boolean(newVal);
+      }
       return String(oldVal) !== String(newVal);
     });
     if (hasSensitiveChange) {

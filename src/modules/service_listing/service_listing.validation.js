@@ -18,21 +18,31 @@ const addonItemSchema = Joi.object({
 });
 
 export const coverageAreaItemSchema = Joi.object({
-  id: Joi.number().integer().positive().allow(null).optional(),
+  id: Joi.alternatives().try(Joi.number().integer().positive(), Joi.string().trim().max(100)).allow(null, '').optional(),
   coverage_scope: Joi.string().valid('PUBLIC', 'SOCIETY', 'SOCIETY_AND_PUBLIC').default('PUBLIC'),
   coverage_method: Joi.string().valid('RADIUS', 'LOCALITY', 'PINCODE', 'CITY', 'SOCIETY').default('RADIUS'),
+  area_name: Joi.string().trim().max(255).allow(null, '').optional(),
+  state_id: Joi.number().integer().positive().allow(null).optional(),
+  district_id: Joi.number().integer().positive().allow(null).optional(),
   city_id: Joi.number().integer().positive().allow(null).optional(),
+  city_name: Joi.string().trim().max(150).allow(null, '').optional(),
   locality_id: Joi.number().integer().positive().allow(null).optional(),
+  locality_name: Joi.string().trim().max(150).allow(null, '').optional(),
   pincode_id: Joi.number().integer().positive().allow(null).optional(),
+  pincode: Joi.string().trim().max(20).allow(null, '').optional(),
   society_id: Joi.number().integer().positive().allow(null).optional(),
   origin_latitude: Joi.number().min(-90).max(90).allow(null).optional(),
   origin_longitude: Joi.number().min(-180).max(180).allow(null).optional(),
   origin_address: Joi.string().trim().max(255).allow(null, '').optional(),
   radius_option_id: Joi.number().integer().positive().allow(null).optional(),
-  resolved_radius_km: Joi.number().min(0.1).max(500).allow(null).optional(),
+  resolved_radius_km: Joi.number().min(0.5).max(150).allow(null).optional(),
+  custom_radius_km: Joi.number().min(0.5).max(150).allow(null).optional(),
+  radius_km: Joi.number().min(0.5).max(1000).allow(null).optional(),
+  radius_label: Joi.string().trim().max(120).allow(null, '').optional(),
+  society_access_status: Joi.string().trim().max(50).allow(null, '').optional(),
   is_active: Joi.boolean().default(true),
   display_order: Joi.number().integer().min(0).default(0),
-});
+}).unknown(true);
 
 export const createListingSchema = Joi.object({
   title: Joi.string().trim().min(3).max(255).required(),
@@ -128,7 +138,9 @@ export const queryListingsSchema = Joi.object({
   execution_method_id: Joi.number().integer().positive().optional(),
   search: Joi.string().trim().max(100).allow(null, '').optional(),
   city: Joi.string().trim().max(100).allow(null, '').optional(),
+  city_name: Joi.string().trim().max(100).allow(null, '').optional(),
   locality: Joi.string().trim().max(100).allow(null, '').optional(),
+  locality_name: Joi.string().trim().max(100).allow(null, '').optional(),
   pincode: Joi.string().trim().pattern(/^\d{6}$/).allow(null, '').optional(),
   state_id: Joi.number().integer().positive().optional(),
   district_id: Joi.number().integer().positive().optional(),
@@ -137,6 +149,7 @@ export const queryListingsSchema = Joi.object({
   pincode_id: Joi.number().integer().positive().optional(),
   lat: Joi.number().min(-90).max(90).optional(),
   lng: Joi.number().min(-180).max(180).optional(),
+  lon: Joi.number().min(-180).max(180).optional(),
   latitude: Joi.number().min(-90).max(90).optional(),
   longitude: Joi.number().min(-180).max(180).optional(),
   radius: Joi.number().min(0.1).max(500).optional(),
@@ -145,8 +158,9 @@ export const queryListingsSchema = Joi.object({
   min_price: Joi.number().min(0).optional(),
   max_price: Joi.number().min(0).optional(),
   sort_by: Joi.string().valid('recommended', 'distance', 'rating', 'price_asc', 'price_desc', 'newest').allow(null, '').optional(),
+  sort: Joi.string().valid('recommended', 'distance', 'rating', 'price_asc', 'price_desc', 'newest', 'relevance', 'featured').allow(null, '').optional(),
   verified_only: Joi.alternatives().try(Joi.boolean(), Joi.string().valid('true', 'false')).optional(),
   is_verified: Joi.alternatives().try(Joi.boolean(), Joi.string().valid('true', 'false')).optional(),
   page: Joi.number().integer().min(1).default(1),
-  limit: Joi.number().integer().min(1).max(100).default(20),
+  limit: Joi.number().integer().min(1).max(200).default(50),
 });
