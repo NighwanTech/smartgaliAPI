@@ -6,6 +6,7 @@ import User from '../user/user.model.js';
 import RefreshToken from '../auth/refresh_token.model.js';
 import env from '../../config/env.js';
 import { sendOtpEmail } from '../../utils/emailService.js';
+import { parseDbTimestampMs } from '../../utils/date.util.js';
 import sequelize from '../../config/db.js';
 import UserProfile from './userProfile.model.js';
 import BusinessProfile from '../business_profile/business_profile.model.js';
@@ -41,7 +42,7 @@ const saveOtpAndDispatchEmail = async (user, email, otp, updates) => {
   await user.update(updates);
 
   try {
-    await sendOtpEmail(email, otp);
+    await sendOtpEmail(email, otp, { purpose: 'login' });
   } catch (emailError) {
     try {
       await user.update(previousValues);
@@ -124,27 +125,26 @@ export const sendOTP = async (req, res, next) => {
     }
 
     // ── Check if User is Blocked from requesting OTP ──────────────
-    if (user.otpBlockedUntil && new Date(user.otpBlockedUntil).getTime() > Date.now()) {
-      const waitMins = Math.ceil((new Date(user.otpBlockedUntil).getTime() - Date.now()) / 60000);
+    const blockedUntilMs = parseDbTimestampMs(user.otpBlockedUntil);
+    if (blockedUntilMs && blockedUntilMs > Date.now()) {
+      const waitMins = Math.ceil((blockedUntilMs - Date.now()) / 60000);
       return errorResponse(res, 403, `Too many attempts. You are blocked for ${waitMins} more minutes.`);
     }
 
     // ── Reset counts if block has expired OR > 1 hour since last OTP ──
     let resendCount = user.otpResendCount || 0;
     let blockedUntil = user.otpBlockedUntil;
-    if (user.otpSentAt) {
-      const hoursSinceLastOtp = (Date.now() - new Date(user.otpSentAt).getTime()) / 3600000;
+    const lastOtpSentMs = parseDbTimestampMs(user.otpSentAt);
+    if (lastOtpSentMs) {
+      const hoursSinceLastOtp = (Date.now() - lastOtpSentMs) / 3600000;
       if (hoursSinceLastOtp > 1) {
         resendCount = 0;
         blockedUntil = null;
       }
     }
 
-    // ── Generate OTP ──────────────────────────────────────────────
-    const rawOtp =
-      process.env.NODE_ENV === 'development'
-        ? '123456'
-        : String(crypto.randomInt(100000, 999999));
+    // ── Generate cryptographically random 6-digit OTP ─────────────
+    const rawOtp = String(crypto.randomInt(100000, 1000000));
 
     // ── Hash OTP (bcrypt, saltRounds = 10) ───────────────────────
     const saltRounds = 10;
@@ -164,8 +164,8 @@ export const sendOTP = async (req, res, next) => {
       email: cleanEmail,
       channel: 'email',
       expiresAt: otpExpiry,
-      // NEVER expose OTP in production; shown here only for local dev
-      ...(process.env.NODE_ENV === 'development' && { devOtp: rawOtp, devEmail: cleanEmail }),
+      ...(process.env.NODE_ENV === 'development' &&
+        process.env.ALLOW_DEV_OTP_RESPONSE === 'true' && { devOtp: rawOtp, devEmail: cleanEmail }),
     });
   } catch (error) {
     next(error);
@@ -198,16 +198,18 @@ export const resendOTP = async (req, res, next) => {
     }
 
     // ── Check if User is Blocked ──────────────────────────────────
-    if (user.otpBlockedUntil && new Date(user.otpBlockedUntil).getTime() > Date.now()) {
-      const waitMins = Math.ceil((new Date(user.otpBlockedUntil).getTime() - Date.now()) / 60000);
+    const blockedUntilMs = parseDbTimestampMs(user.otpBlockedUntil);
+    if (blockedUntilMs && blockedUntilMs > Date.now()) {
+      const waitMins = Math.ceil((blockedUntilMs - Date.now()) / 60000);
       return errorResponse(res, 403, `Too many attempts. You are blocked for ${waitMins} more minutes.`);
     }
 
     // ── Reset counts if > 1 hour since last OTP (persisted) ──────
     let resendCount = user.otpResendCount || 0;
     let blockedUntil = user.otpBlockedUntil;
-    if (user.otpSentAt) {
-      const hoursSinceLastOtp = (Date.now() - new Date(user.otpSentAt).getTime()) / 3600000;
+    const lastOtpSentMs = parseDbTimestampMs(user.otpSentAt);
+    if (lastOtpSentMs) {
+      const hoursSinceLastOtp = (Date.now() - lastOtpSentMs) / 3600000;
       if (hoursSinceLastOtp > 1) {
         resendCount = 0;
         blockedUntil = null;
@@ -215,8 +217,8 @@ export const resendOTP = async (req, res, next) => {
     }
 
     // ── 30-second cooldown check ───────────────────────────────────
-    if (user.otpSentAt) {
-      const secondsSinceLastOtp = (Date.now() - new Date(user.otpSentAt).getTime()) / 1000;
+    if (lastOtpSentMs) {
+      const secondsSinceLastOtp = (Date.now() - lastOtpSentMs) / 1000;
       if (secondsSinceLastOtp < 30) {
         const waitSeconds = Math.ceil(30 - secondsSinceLastOtp);
         return errorResponse(res, 429, `Please wait ${waitSeconds} more seconds before requesting a new OTP.`);
@@ -233,10 +235,7 @@ export const resendOTP = async (req, res, next) => {
     }
 
     // ── Generate & Hash New OTP ───────────────────────────────────
-    const rawOtp =
-      process.env.NODE_ENV === 'development'
-        ? '123456'
-        : String(crypto.randomInt(100000, 999999));
+    const rawOtp = String(crypto.randomInt(100000, 1000000));
     const hashedOtp = await bcrypt.hash(rawOtp, 10);
     const otpExpiry = new Date(Date.now() + 5 * 60 * 1000);
 
@@ -251,7 +250,8 @@ export const resendOTP = async (req, res, next) => {
     return successResponse(res, 200, 'A new OTP has been successfully dispatched to your email.', {
       email: cleanEmail,
       expiresAt: otpExpiry,
-      ...(process.env.NODE_ENV === 'development' && { devOtp: rawOtp }),
+      ...(process.env.NODE_ENV === 'development' &&
+        process.env.ALLOW_DEV_OTP_RESPONSE === 'true' && { devOtp: rawOtp }),
     });
   } catch (error) {
     next(error);
@@ -292,7 +292,8 @@ export const verifyOTP = async (req, res, next) => {
     }
 
     // ── Check expiry ──────────────────────────────────────────────
-    if (!user.currentOtp || !user.otpExpiresAt || new Date() > new Date(user.otpExpiresAt)) {
+    const otpExpiresMs = parseDbTimestampMs(user.otpExpiresAt);
+    if (!user.currentOtp || !otpExpiresMs || Date.now() > otpExpiresMs) {
       const err = new Error('OTP has expired. Please request a new OTP.');
       err.statusCode = 400;
       return next(err);

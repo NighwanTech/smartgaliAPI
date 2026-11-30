@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Follow Model — Phase 8
  * ─────────────────────────────────────────────────────────────────────────────
  * Represents a unidirectional "follow" relationship:
@@ -41,6 +41,11 @@ const Follow = sequelize.define('Follow', {
       key: 'userId',
     },
   },
+  status: {
+    type: DataTypes.ENUM('pending', 'accepted', 'rejected'),
+    allowNull: false,
+    defaultValue: 'accepted',
+  },
   ...commonFields,
 }, {
   timestamps: false,
@@ -66,5 +71,50 @@ const Follow = sequelize.define('Follow', {
 // Associations
 Follow.belongsTo(User, { foreignKey: 'follower_id', as: 'follower' });
 Follow.belongsTo(User, { foreignKey: 'following_id', as: 'following' });
+
+let followSchemaReadyPromise = null;
+
+/**
+ * Ensures the `follows.status` column exists in older databases created before
+ * private follow requests were introduced. Safe no-op during unit tests.
+ */
+export const ensureFollowSchemaReady = async () => {
+  const isMocked = Boolean(
+    Follow.findOne?.mock ||
+    Follow.findAll?.mock ||
+    Follow.findAndCountAll?.mock ||
+    Follow.create?.mock ||
+    Follow.count?.mock ||
+    Follow.destroy?.mock
+  );
+  if (process.env.NODE_ENV === 'test' || isMocked) {
+    return true;
+  }
+  if (!followSchemaReadyPromise) {
+    followSchemaReadyPromise = (async () => {
+      try {
+        const [cols] = await sequelize.query(
+          `SELECT COLUMN_NAME
+           FROM INFORMATION_SCHEMA.COLUMNS
+           WHERE TABLE_SCHEMA = DATABASE()
+             AND TABLE_NAME = 'follows'
+             AND COLUMN_NAME = 'status'`
+        );
+        if (!Array.isArray(cols) || cols.length === 0) {
+          await sequelize.query(
+            `ALTER TABLE follows
+             ADD COLUMN status ENUM('pending', 'accepted', 'rejected') NOT NULL DEFAULT 'accepted'
+             AFTER following_id`
+          );
+        }
+        return true;
+      } catch {
+        followSchemaReadyPromise = null;
+        return false;
+      }
+    })();
+  }
+  return followSchemaReadyPromise;
+};
 
 export default Follow;

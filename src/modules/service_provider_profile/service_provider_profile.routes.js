@@ -16,9 +16,12 @@ import {
 
 const router = express.Router();
 
-// Dev mode helper: fallback admin for local testing
+// Explicit opt-in dev admin bypass (disabled by default across local & production)
 const devAdminCheck = (req, res, next) => {
-  if (process.env.NODE_ENV === 'development' || !process.env.NODE_ENV) {
+  if (
+    process.env.NODE_ENV === 'development' &&
+    process.env.ALLOW_DEV_ADMIN_BYPASS === 'true'
+  ) {
     if (!req.user) {
       req.user = { id: 391, userId: 391, userRole: 'super_admin' };
     }
@@ -83,7 +86,7 @@ router.get('/documents/:documentId/file', authenticate, serviceProviderProfileCo
 
 router.get('/status/pending-verification', authenticate, requireGlobalAdmin, serviceProviderProfileController.getPendingVerifications);
 router.get('/:id/documents', authenticate, devAdminCheck, serviceProviderProfileController.getProviderDocumentsForAdmin);
-router.put('/:id/verify', optionalAuthenticate, devAdminCheck, validateBody(verifyProviderSchema), serviceProviderProfileController.verifyProfile);
+router.put('/:id/verify', authenticate, devAdminCheck, validateBody(verifyProviderSchema), serviceProviderProfileController.verifyProfile);
 router.put('/documents/:documentId/verify', authenticate, requireGlobalAdmin, validateBody(verifyProviderDocumentSchema), serviceProviderProfileController.verifyProviderDocument);
 router.post('/bulk-delete', authenticate, requireGlobalAdmin, serviceProviderProfileController.bulkDeleteProfiles);
 

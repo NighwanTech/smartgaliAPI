@@ -24,6 +24,9 @@ import * as societyAnnouncementService from '../society_announcement/society_ann
 import * as societyComplaintService from '../society_complaint/society_complaint.service.js';
 import * as eventService from '../event/event.service.js';
 import * as communityService from '../community/community.service.js';
+import Post from '../post/post.model.js';
+import Community from '../community/community.model.js';
+import { serializePost } from '../post/post.service.js';
 import { getHomeFeed } from '../feed/feed.service.js';
 
 const ACTIVE_BOOKING_STATUSES = [
@@ -90,6 +93,90 @@ const extractLocationQuery = (query = {}) => {
 
 const settledValue = (settled, fallback) =>
   settled && settled.status === 'fulfilled' ? settled.value : fallback;
+
+export const loadPublicFeedFallback = async (locQuery = {}, limit = 3) => {
+  const safeLimit = Math.max(1, Math.min(10, Number(limit) || 3));
+  const include = [
+    {
+      model: User,
+      as: 'author',
+      attributes: ['userId', 'userName'],
+      include: [{
+        model: UserProfile,
+        as: 'profile',
+        attributes: ['fullName', 'avatarUrl'],
+        required: false,
+      }],
+    },
+    {
+      model: Community,
+      as: 'community',
+      attributes: ['communityId', 'communityName', 'cover_image', 'is_private'],
+      required: false,
+      where: { is_deleted: false, status: 'active' },
+    },
+  ];
+  const baseAttrs = [
+    'id', 'user_id', 'community_id', 'content', 'type', 'visibility',
+    'media_url', 'is_pinned', 'is_edited', 'comments_disabled',
+    'location_name', 'likes_count', 'comments_count', 'shares_count', 'created_at',
+  ];
+
+  const locationTokens = [
+    locQuery?.locality_name,
+    locQuery?.locality,
+    locQuery?.city_name,
+    locQuery?.city,
+  ]
+    .map((v) => String(v || '').trim())
+    .filter((v) => v.length >= 2);
+
+  let rows = [];
+  if (locationTokens.length > 0) {
+    rows = await Post.findAll({
+      attributes: baseAttrs,
+      where: {
+        is_deleted: false,
+        is_active: true,
+        visibility: 'public',
+        [Op.or]: locationTokens.map((tok) => ({
+          location_name: { [Op.like]: `%${tok}%` },
+        })),
+      },
+      include,
+      order: [['created_at', 'DESC'], ['id', 'DESC']],
+      limit: safeLimit,
+    });
+  }
+
+  if (rows.length < safeLimit) {
+    const existingIds = rows.map((r) => Number(r.id));
+    const globalRows = await Post.findAll({
+      attributes: baseAttrs,
+      where: {
+        is_deleted: false,
+        is_active: true,
+        visibility: 'public',
+        ...(existingIds.length > 0 ? { id: { [Op.notIn]: existingIds } } : {}),
+      },
+      include,
+      order: [['created_at', 'DESC'], ['id', 'DESC']],
+      limit: safeLimit - rows.length,
+    });
+    rows = [...rows, ...globalRows];
+  }
+
+  return rows.map((post) => {
+    const media = post.media_url
+      ? [{ id: null, url: post.media_url, type: post.type === 'video' ? 'video' : 'image' }]
+      : [];
+    return {
+      ...serializePost(post, post.author, media, post.community),
+      isSaved: false,
+      isLikedByMe: false,
+    };
+  });
+};
 
 const loadUserContext = async (userId, tokenUser) => {
   if (!userId) {
@@ -551,6 +638,10 @@ export const getSuperHomeOverview = async ({ user = null, query = {} } = {}) => 
 
   const communitiesPayload = settledValue(communitiesRes, { communities: [], total: 0 });
   const feedPayload = settledValue(feedRes, { timeline: [], posts: [] });
+  let recentFeed = (feedPayload.timeline || feedPayload.posts || []).slice(0, 3);
+  if (recentFeed.length === 0) {
+    recentFeed = await loadPublicFeedFallback(locQuery, 3).catch(() => []);
+  }
   const promoBanners = await loadPromoBanners(nearbyShops).catch(() => []);
 
   return {
@@ -576,7 +667,7 @@ export const getSuperHomeOverview = async ({ user = null, query = {} } = {}) => 
       upcoming_events: eventsPayload.events || [],
       communities: communitiesPayload.communities || [],
       total_communities: Number(communitiesPayload.total || (communitiesPayload.communities || []).length),
-      recent_feed: (feedPayload.timeline || feedPayload.posts || []).slice(0, 3),
+      recent_feed: recentFeed,
     },
     module_stats: {
       servicesCount: Number(serviceListingsPayload.total || featuredServices.length),

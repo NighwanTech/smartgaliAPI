@@ -10,6 +10,7 @@ import * as businessOfferService from '../business_offer/business_offer.service.
 import * as businessCoverageService from '../business_profile/business_coverage.service.js';
 import * as razorpayService from './razorpay.service.js';
 import { getIO } from '../../socket.js';
+import { emitNotification } from '../notification/notification.service.js';
 
 const ORDER_STATUS_LABELS = {
   new: 'Order Placed by Customer',
@@ -998,15 +999,21 @@ export const createOrder = async (payload, currentUser) => {
         if (created?.business?.userId) {
           io.to(`user:${created.business.userId}`).emit('order:new_order', formatted);
           io.to(`user_${created.business.userId}`).emit('order:new_order', formatted);
-          io.to(`user:${created.business.userId}`).emit('notification:new', {
-            id: `notif_${Date.now()}`,
-            type: 'order',
+          emitNotification({
+            recipientId: created.business.userId,
+            actorId: order.customer_user_id || null,
+            type: 'business_order',
             title: 'New Order Received',
-            message: `New order #${formatted.order_number || formatted.orderNumber} received from ${formatted.customer_name || formatted.customerName}!`,
-            targetId: String(formatted.id),
-            order: formatted,
-            timestamp: new Date().toISOString(),
-          });
+            message: `New order #${formatted.order_number || formatted.orderNumber} received (${formatted.items?.length || 1} items).`,
+            data: {
+              profileRole: 'business',
+              targetRole: 'business',
+              businessId: Number(order.business_id),
+              orderId: String(formatted.id),
+              orderNumber: formatted.order_number || formatted.orderNumber,
+            },
+            sendPush: true,
+          }).catch(() => {});
         }
         io.to(`business_${order.business_id}`).emit('order:new_order', formatted);
         io.to(`business:${order.business_id}`).emit('order:new_order', formatted);
@@ -1300,15 +1307,21 @@ export const updateOrderStatus = async (idOrNumber, nextStatus, options = {}) =>
         if (refreshed?.customer_user_id) {
           io.to(`user:${refreshed.customer_user_id}`).emit('order:status_updated', formatted);
           io.to(`user_${refreshed.customer_user_id}`).emit('order:status_updated', formatted);
-          io.to(`user:${refreshed.customer_user_id}`).emit('notification:new', {
-            id: `notif_${Date.now()}`,
-            type: 'order',
+          emitNotification({
+            recipientId: refreshed.customer_user_id,
+            actorId: refreshed.business?.userId || null,
+            type: 'customer_order_update',
             title: 'Order Status Update',
             message: `Your order #${formatted.order_number || formatted.orderNumber} is now ${formatted.status}!`,
-            targetId: String(formatted.id),
-            order: formatted,
-            timestamp: new Date().toISOString(),
-          });
+            data: {
+              profileRole: 'resident',
+              targetRole: 'resident',
+              businessId: Number(refreshed.business_id),
+              orderId: String(formatted.id),
+              orderNumber: formatted.order_number || formatted.orderNumber,
+            },
+            sendPush: true,
+          }).catch(() => {});
         }
         if (refreshed?.business?.userId) {
           io.to(`user:${refreshed.business.userId}`).emit('order:status_updated', formatted);

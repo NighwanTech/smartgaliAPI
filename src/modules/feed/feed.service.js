@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Feed Service - Scalability Hardening Phase 10
  * â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
  * Optimizations:
@@ -22,7 +22,7 @@
 import sequelize from '../../config/db.js';
 import { Op } from 'sequelize';
 import Post from '../post/post.model.js';
-import Follow from '../follow/follow.model.js';
+import Follow, { ensureFollowSchemaReady } from '../follow/follow.model.js';
 import User from '../user/user.model.js';
 import UserProfile from '../userProfile/userProfile.model.js';
 import PostLike from '../post_like/post_like.model.js';
@@ -97,9 +97,10 @@ export const getHomeFeed = async (userId, { limit, cursor } = {}) => {
       feedCacheMissesTotal.inc();
     }
 
-    // --- 1. Get followed user IDs ---
+    // --- 1. Get accepted followed user IDs ---
+    await ensureFollowSchemaReady();
     const followRows = await Follow.findAll({
-      where: { follower_id: userId, is_deleted: false },
+      where: { follower_id: userId, status: 'accepted', is_deleted: false },
       attributes: ['following_id'],
     });
     const followedIds = followRows.map((r) => Number(r.following_id));

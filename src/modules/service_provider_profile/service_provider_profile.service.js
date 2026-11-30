@@ -907,7 +907,14 @@ export const verifyProfile = async (id, { is_verified, verification_status, rema
       type: 'provider_verified',
       title,
       message: msg,
-      data: { target: 'provider_verification', providerId: profile.id, status: verification_status },
+      data: {
+        target: 'provider_verification',
+        providerId: profile.id,
+        status: verification_status,
+        isProvider: true,
+        profileRole: 'provider',
+        targetRole: 'provider',
+      },
       preferenceKey: 'booking_requests',
       sendPush: true,
     });
@@ -1158,7 +1165,15 @@ export const verifyProviderDocument = async (documentId, { status, rejection_rea
     message: status === 'verified'
       ? `Your document (${doc.title || doc.document_type}) has been approved.`
       : `Your document (${doc.title || doc.document_type}) was rejected.${rejection_reason ? ' Reason: ' + rejection_reason : ''}`,
-    data: { target: 'provider_document', documentId: doc.id, status },
+    data: {
+      target: 'provider_document',
+      documentId: doc.id,
+      providerId: doc.provider_id || null,
+      status,
+      isProvider: true,
+      profileRole: 'provider',
+      targetRole: 'provider',
+    },
     preferenceKey: 'booking_requests',
     sendPush: true,
   });

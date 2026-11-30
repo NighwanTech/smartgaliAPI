@@ -21,6 +21,10 @@ import {
   getFollowing,
   discoverUsers,
   getUserPublicProfile,
+  getIncomingFollowRequests,
+  getSentFollowRequests as fetchSentFollowRequests,
+  acceptFollowRequest,
+  rejectFollowRequest,
   FollowError,
 } from './follow.service.js';
 
@@ -42,7 +46,7 @@ export const follow = async (req, res, next) => {
       followingId,
       req.correlationId,
     );
-    return successResponse(res, 201, 'Followed successfully.', result);
+    return successResponse(res, 201, result.message || 'Followed successfully.', result);
   } catch (error) {
     if (error instanceof FollowError) {
       return errorResponse(res, error.statusCode, error.message);
@@ -133,6 +137,70 @@ export const getProfile = async (req, res, next) => {
     const targetUserId = req.params.id;
     const result = await getUserPublicProfile(currentUserId, targetUserId);
     return successResponse(res, 200, 'User profile fetched successfully.', result);
+  } catch (error) {
+    if (error instanceof FollowError) {
+      return errorResponse(res, error.statusCode, error.message);
+    }
+    next(error);
+  }
+};
+
+/**
+ * GET /api/v1/users/follow-requests?page=1&limit=20
+ */
+export const getFollowRequests = async (req, res, next) => {
+  try {
+    const { page, limit } = req.query;
+    const result = await getIncomingFollowRequests(req.user.id, { page, limit });
+    return successResponse(res, 200, 'Follow requests fetched successfully.', result);
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * GET /api/v1/users/follow-requests/sent?page=1&limit=20
+ */
+export const getSentFollowRequests = async (req, res, next) => {
+  try {
+    const { page, limit } = req.query;
+    const result = await fetchSentFollowRequests(req.user.id, { page, limit });
+    return successResponse(res, 200, 'Sent follow requests fetched successfully.', result);
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * POST /api/v1/users/follow-requests/:requestId/accept
+ */
+export const acceptRequest = async (req, res, next) => {
+  try {
+    const { requestId } = req.params;
+    if (!requestId) {
+      return errorResponse(res, 400, 'requestId is required.');
+    }
+    const result = await acceptFollowRequest(requestId, req.user.id, req.correlationId);
+    return successResponse(res, 200, result.message || 'Follow request accepted.', result);
+  } catch (error) {
+    if (error instanceof FollowError) {
+      return errorResponse(res, error.statusCode, error.message);
+    }
+    next(error);
+  }
+};
+
+/**
+ * POST /api/v1/users/follow-requests/:requestId/reject
+ */
+export const rejectRequest = async (req, res, next) => {
+  try {
+    const { requestId } = req.params;
+    if (!requestId) {
+      return errorResponse(res, 400, 'requestId is required.');
+    }
+    const result = await rejectFollowRequest(requestId, req.user.id, req.correlationId);
+    return successResponse(res, 200, result.message || 'Follow request rejected.', result);
   } catch (error) {
     if (error instanceof FollowError) {
       return errorResponse(res, error.statusCode, error.message);

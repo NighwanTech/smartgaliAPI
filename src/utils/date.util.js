@@ -29,6 +29,20 @@ export const toNormalizedIsoString = (val) => {
   return isNaN(d.getTime()) ? new Date(val).toISOString() : d.toISOString();
 };
 
+export const parseDbDate = (val) => {
+  const iso = toNormalizedIsoString(val);
+  if (!iso) return null;
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? null : d;
+};
+
+export const parseDbTimestampMs = (val) => {
+  const d = parseDbDate(val);
+  return d ? d.getTime() : null;
+};
+
 export default {
   toNormalizedIsoString,
+  parseDbDate,
+  parseDbTimestampMs,
 };

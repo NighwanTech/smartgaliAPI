@@ -1,4 +1,4 @@
-﻿import { successResponse, errorResponse } from '../../utils/response.js';
+import { successResponse, errorResponse } from '../../utils/response.js';
 import * as notificationService from './notification.service.js';
 
 // ── CREATE ────────────────────────────────────────────────────────────────────
@@ -16,7 +16,7 @@ export const createNotification = async (req, res, next) => {
 
 export const getMyNotifications = async (req, res, next) => {
   try {
-    const { page, limit, unreadOnly, types } = req.query;
+    const { page, limit, unreadOnly, types, scope, businessId, providerId } = req.query;
 
     // Support ?types=alert,system,reminder from the mobile tab filter
     const typeFilter = types
@@ -28,6 +28,9 @@ export const getMyNotifications = async (req, res, next) => {
       limit,
       unreadOnly: unreadOnly === 'true' || unreadOnly === '1',
       types: typeFilter,
+      scope: scope || null,
+      businessId: businessId || null,
+      providerId: providerId || null,
     });
     return successResponse(res, 200, 'Notifications fetched successfully', result);
   } catch (error) {
@@ -37,7 +40,12 @@ export const getMyNotifications = async (req, res, next) => {
 
 export const getMyUnreadCount = async (req, res, next) => {
   try {
-    const unreadCount = await notificationService.getUnreadCount(req.user.id);
+    const { scope, businessId, providerId } = req.query;
+    const unreadCount = await notificationService.getUnreadCount(req.user.id, {
+      scope: scope || null,
+      businessId: businessId || null,
+      providerId: providerId || null,
+    });
     return successResponse(res, 200, 'Unread count fetched successfully', { unreadCount });
   } catch (error) {
     next(error);

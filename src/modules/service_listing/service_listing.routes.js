@@ -16,33 +16,31 @@ import {
 const router = express.Router();
 
 /**
- * Middleware: Authenticates token or seamlessly falls back to dev provider user in development.
- * Requested by user to allow resident accounts / local dev testing without token or KYC blocks.
+ * Middleware: Authenticates JWT token cleanly (explicit BYPASS_SERVICE_AUTH=true opt-in only for local dev).
  */
 export const authenticateOrDevBypass = async (req, res, next) => {
-  const isDev = process.env.NODE_ENV === 'development' || !env.isProduction || process.env.BYPASS_SERVICE_AUTH === 'true';
+  const isDevBypass =
+    process.env.NODE_ENV === 'development' &&
+    process.env.BYPASS_SERVICE_AUTH === 'true';
   const authHeader = req.headers.authorization;
 
   if (authHeader && authHeader.startsWith('Bearer ')) {
     return authenticate(req, res, (err) => {
       if (err) {
-        if (isDev) {
+        if (isDevBypass) {
           req.user = { id: 391, userId: 391, userRole: 'provider' };
           return next();
         }
         return next(err);
       }
-      if (isDev && req.user) {
-        // If testing account is resident, allow provider operations during dev bypass
-        if (req.user.userRole === 'resident' || !req.user.userRole) {
-          req.user.userRole = 'provider';
-        }
+      if (isDevBypass && req.user && (req.user.userRole === 'resident' || !req.user.userRole)) {
+        req.user.userRole = 'provider';
       }
       return next();
     });
   }
 
-  if (isDev) {
+  if (isDevBypass) {
     req.user = { id: 391, userId: 391, userRole: 'provider' };
     return next();
   }

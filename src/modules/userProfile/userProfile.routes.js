@@ -2,6 +2,7 @@ import express from 'express';
 import * as userProfileController from './userProfile.controller.js';
 import { validate, sendOtpSchema, verifyOtpSchema } from './userProfile.validation.js';
 import { authenticate } from '../../middleware/auth.middleware.js';
+import { authOtpSendLimiter, authOtpVerifyLimiter } from '../../middleware/rateLimit.middleware.js';
 
 const router = express.Router();
 
@@ -61,7 +62,7 @@ const router = express.Router();
  *       422:
  *         description: Validation error
  */
-router.post('/send-otp', validate(sendOtpSchema), userProfileController.sendOTP);
+router.post('/send-otp', authOtpSendLimiter, validate(sendOtpSchema), userProfileController.sendOTP);
 
 /**
  * @swagger
@@ -89,7 +90,7 @@ router.post('/send-otp', validate(sendOtpSchema), userProfileController.sendOTP)
  *       404:
  *         description: User not found
  */
-router.post('/resend-otp', userProfileController.resendOTP);
+router.post('/resend-otp', authOtpSendLimiter, userProfileController.resendOTP);
 
 /**
  * @swagger
@@ -151,7 +152,7 @@ router.post('/resend-otp', userProfileController.resendOTP);
  *       422:
  *         description: Validation error
  */
-router.post('/verify-otp', validate(verifyOtpSchema), userProfileController.verifyOTP);
+router.post('/verify-otp', authOtpVerifyLimiter, validate(verifyOtpSchema), userProfileController.verifyOTP);
 
 /**
  * @swagger

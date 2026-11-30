@@ -23,6 +23,10 @@ import {
   unfollow,
   discover,
   getProfile,
+  getFollowRequests,
+  getSentFollowRequests,
+  acceptRequest,
+  rejectRequest,
 } from './follow.controller.js';
 
 const router = express.Router();
@@ -116,6 +120,50 @@ router.get('/followers', followers);
  *         description: Paginated list of users being followed
  */
 router.get('/following', following);
+
+/**
+ * @swagger
+ * /api/v1/users/follow-requests:
+ *   get:
+ *     summary: Get incoming pending follow requests
+ *     tags: [Follow]
+ *     security:
+ *       - bearerAuth: []
+ */
+router.get('/follow-requests', getFollowRequests);
+
+/**
+ * @swagger
+ * /api/v1/users/follow-requests/sent:
+ *   get:
+ *     summary: Get outgoing pending follow requests
+ *     tags: [Follow]
+ *     security:
+ *       - bearerAuth: []
+ */
+router.get('/follow-requests/sent', getSentFollowRequests);
+
+/**
+ * @swagger
+ * /api/v1/users/follow-requests/{requestId}/accept:
+ *   post:
+ *     summary: Accept an incoming follow request
+ *     tags: [Follow]
+ *     security:
+ *       - bearerAuth: []
+ */
+router.post('/follow-requests/:requestId/accept', followLimiter, acceptRequest);
+
+/**
+ * @swagger
+ * /api/v1/users/follow-requests/{requestId}/reject:
+ *   post:
+ *     summary: Reject an incoming follow request
+ *     tags: [Follow]
+ *     security:
+ *       - bearerAuth: []
+ */
+router.post('/follow-requests/:requestId/reject', followLimiter, rejectRequest);
 
 /**
  * @swagger

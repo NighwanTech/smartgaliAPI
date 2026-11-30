@@ -4,6 +4,7 @@ import { Op } from 'sequelize';
 import sequelize from '../../config/db.js';
 import env from '../../config/env.js';
 import { sendOtpEmail } from '../../utils/emailService.js';
+import { parseDbTimestampMs } from '../../utils/date.util.js';
 import { logger } from '../../utils/logger.js';
 import User from '../user/user.model.js';
 import * as profileService from '../profile/profile.service.js';
@@ -24,6 +25,7 @@ import { normalizeEmail, normalizeMobile } from './auth.validation.js';
 
 const SALT_ROUNDS = 10;
 const OTP_TTL_MS = 5 * 60 * 1000;
+const OTP_RESEND_COOLDOWN_MS = 30 * 1000;
 const PENDING_TTL_MS = 15 * 60 * 1000;
 const MAX_OTP_ATTEMPTS = 5;
 const INVALID_CREDENTIALS = 'Invalid identifier or password.';
@@ -90,7 +92,7 @@ const sendNewOtp = async ({ email, purpose, userId = null, pendingSignupId = nul
     expires_at: new Date(Date.now() + OTP_TTL_MS),
   });
   try {
-    await sendOtpEmail(email, rawOtp);
+    await sendOtpEmail(email, rawOtp, { purpose });
   } catch (error) {
     await row.destroy().catch(() => {});
     throw error;
@@ -120,6 +122,21 @@ export const signup = async ({ name, mobile, email }) => {
   if (existing?.email?.toLowerCase() === cleanEmail) throw authError('Email is already registered.', 409);
   if (existing) throw authError('Mobile number is already registered.', 409);
 
+  // Enforce 30-second per-email cooldown on active signup attempts to protect SMTP quota
+  const recentPending = await PendingSignup.findOne({
+    where: {
+      email: cleanEmail,
+      consumed_at: null,
+    },
+    order: [['created_at', 'DESC']],
+    attributes: ['id', 'created_at'],
+  });
+  const recentCreatedMs = parseDbTimestampMs(recentPending?.created_at);
+  if (recentCreatedMs && Date.now() - recentCreatedMs < OTP_RESEND_COOLDOWN_MS) {
+    const waitSeconds = Math.max(1, Math.ceil((OTP_RESEND_COOLDOWN_MS - (Date.now() - recentCreatedMs)) / 1000));
+    throw authError(`Please wait ${waitSeconds} seconds before requesting another verification code.`, 429);
+  }
+
   // Preserve referenced signup rows: email_otps has a foreign key to this
   // table, so deleting an earlier attempt can fail under MySQL's default
   // RESTRICT behavior. Marking it consumed also invalidates its OTP/session.
@@ -129,6 +146,7 @@ export const signup = async ({ name, mobile, email }) => {
       consumed_at: null,
     },
   });
+  await rejectOtherActiveOtps({ email: cleanEmail, purpose: 'signup' });
   const pending = await PendingSignup.create({
     name,
     email: cleanEmail,
@@ -211,7 +229,7 @@ export const createPassword = async ({ signupSessionToken, password }) => {
       pending.consumed_at ||
       !pending.email_verified_at ||
       !pending.session_expires_at ||
-      new Date(pending.session_expires_at) <= new Date() ||
+      (parseDbTimestampMs(pending.session_expires_at) ?? 0) <= Date.now() ||
       pending.session_jti_hash !== hashValue(payload.jti)
     ) throw authError('Invalid or expired signup session.', 401);
 
@@ -349,7 +367,7 @@ export const resetPassword = async ({ resetToken, password }) => {
       !otpRow.user_id ||
       otpRow.session_consumed_at ||
       !otpRow.session_expires_at ||
-      new Date(otpRow.session_expires_at) <= new Date() ||
+      (parseDbTimestampMs(otpRow.session_expires_at) ?? 0) <= Date.now() ||
       otpRow.session_jti_hash !== hashValue(payload.jti)
     ) throw authError('Invalid or expired reset session.', 401);
     const user = await User.findOne({
@@ -389,7 +407,7 @@ export const refresh = async ({ refreshToken }, context) => {
       await transaction.commit();
       throw authError('Refresh token reuse detected.', 401);
     }
-    if (new Date(row.expires_at) <= new Date()) throw authError('Invalid refresh token.', 401);
+    if ((parseDbTimestampMs(row.expires_at) ?? 0) <= Date.now()) throw authError('Invalid refresh token.', 401);
     const user = await User.findOne({
       where: { userId: row.user_id, ...activeUserWhere },
       transaction,

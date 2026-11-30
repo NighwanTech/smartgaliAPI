@@ -246,15 +246,11 @@ export const createListing = async (listingData, actorUser) => {
     providerProfile = await getOrCreateProviderProfile(actorId);
     providerId = providerProfile.id;
 
-    const isDevBypass = process.env.NODE_ENV === 'development' || !env.isProduction || process.env.BYPASS_SERVICE_AUTH === 'true';
+    const isDevBypass =
+      process.env.NODE_ENV === 'development' &&
+      process.env.BYPASS_SERVICE_AUTH === 'true';
 
-    if (isDevBypass) {
-      if (!providerProfile.is_verified) {
-        providerProfile.is_verified = true;
-        providerProfile.verification_status = 'verified';
-        await providerProfile.save().catch(() => {});
-      }
-    } else {
+    if (!isDevBypass) {
       if (providerProfile.verification_status === 'underReview') {
         const error = new Error('KYC verification is still in progress. You cannot create or publish services until verified by admin.');
         error.statusCode = 403;
@@ -1161,9 +1157,14 @@ export const getAllListings = async (query = {}) => {
       }
     }
 
-    // Enterprise Verified Provider Filter
-    const verifiedOnly = query.verified_only === true || query.verified_only === 'true' || query.is_verified === true || query.is_verified === 'true';
-    if (verifiedOnly && !provider.is_verified) {
+    // Enterprise Verified Provider Filter: public discovery requires verified providers by default
+    const allowUnverified =
+      query.include_unverified === true || query.include_unverified === 'true';
+    const isProviderVerified = Boolean(
+      provider.is_verified ||
+      ['verified', 'approved'].includes(String(provider.verification_status || '').toLowerCase())
+    );
+    if (!allowUnverified && !isProviderVerified) {
       continue;
     }
 
@@ -1866,7 +1867,7 @@ export const getServiceListingKycStatus = async (serviceId, actorUser) => {
 export const submitServiceListingForReview = async (serviceId, actorUser) => {
   const actorId = (typeof actorUser === 'object' && actorUser !== null)
     ? (actorUser.id || actorUser.userId)
-    : (actorUser || listingData.created_by || listingData.provider_id);
+    : (actorUser || null);
   const isAdmin = isGlobalAdminUser(actorUser);
 
   const listing = await ServiceListing.findOne({
@@ -1874,7 +1875,7 @@ export const submitServiceListingForReview = async (serviceId, actorUser) => {
     include: [
       { model: ServiceProviderProfile, as: 'provider' },
       { model: ServiceCategory, as: 'category' },
-    ]
+    ],
   });
 
   if (!listing) {
@@ -1883,7 +1884,9 @@ export const submitServiceListingForReview = async (serviceId, actorUser) => {
     throw error;
   }
 
-  const isDevBypass = process.env.NODE_ENV === 'development' || !env.isProduction || process.env.BYPASS_SERVICE_AUTH === 'true';
+  const isDevBypass =
+    process.env.NODE_ENV === 'development' &&
+    process.env.BYPASS_SERVICE_AUTH === 'true';
   let providerProfile = null;
   if (!isAdmin && !isDevBypass) {
     providerProfile = await getOrCreateProviderProfile(actorId);
@@ -1906,27 +1909,27 @@ export const submitServiceListingForReview = async (serviceId, actorUser) => {
 
     // 2. Authoritative Provider KYC verification status check
     if (targetProfile && (!targetProfile.is_verified || targetProfile.verification_status !== 'verified')) {
-    const statusLabel = targetProfile.verification_status || 'notSubmitted';
-    await audit({
-      actorId,
-      action: 'SERVICE_KYC_VALIDATION_FAILED',
-      targetType: 'service_listing',
-      targetId: listing.id,
-      after: { reason: 'Provider KYC not verified', verification_status: statusLabel },
-    });
-    const error = new Error(`Cannot submit service for review: Provider KYC verification required (current status: ${statusLabel}).`);
-    error.statusCode = 400;
-    throw error;
-  }
-
-  // 3. Trade Category Authorization Check
-  if (targetProfile.service_category_id && listing.category_id) {
-    if (Number(targetProfile.service_category_id) !== Number(listing.category_id)) {
-      const error = new Error('Unauthorized category: provider is not verified for this service category');
-      error.statusCode = 403;
+      const statusLabel = targetProfile.verification_status || 'notSubmitted';
+      await audit({
+        actorId,
+        action: 'SERVICE_KYC_VALIDATION_FAILED',
+        targetType: 'service_listing',
+        targetId: listing.id,
+        after: { reason: 'Provider KYC not verified', verification_status: statusLabel },
+      });
+      const error = new Error(`Cannot submit service for review: Provider KYC verification required (current status: ${statusLabel}).`);
+      error.statusCode = 400;
       throw error;
     }
-  }
+
+    // 3. Trade Category Authorization Check
+    if (targetProfile?.service_category_id && listing.category_id) {
+      if (Number(targetProfile.service_category_id) !== Number(listing.category_id)) {
+        const error = new Error('Unauthorized category: provider is not verified for this service category');
+        error.statusCode = 403;
+        throw error;
+      }
+    }
   }
 
   // 4. Portfolio Photos count check
@@ -1944,9 +1947,9 @@ export const submitServiceListingForReview = async (serviceId, actorUser) => {
     throw error;
   }
 
-  // 5. Update Listing: If provider is verified, approve immediately for customer marketplace
+  // 5. Verified providers go live immediately; others enter pending review
   const beforeStatus = listing.moderation_status;
-  const isVerifiedProvider = Boolean(targetProfile.is_verified);
+  const isVerifiedProvider = Boolean(targetProfile?.is_verified);
   const targetStatus = isVerifiedProvider ? 'approved' : 'pending';
 
   await listing.update({
@@ -1956,25 +1959,27 @@ export const submitServiceListingForReview = async (serviceId, actorUser) => {
     updatedAt: new Date(),
   });
 
-  // 6. Audit Trail
+  // 6. Audit Trail with correct targetStatus (not hardcoded 'pending')
   await audit({
     actorId,
     action: 'SERVICE_SUBMITTED',
     targetType: 'service_listing',
     targetId: listing.id,
     before: { moderation_status: beforeStatus },
-    after: { moderation_status: 'pending' },
+    after: { moderation_status: targetStatus },
   });
 
-  // 7. Notification (actorId: null ensures system dispatch without self-suppression)
-  if (targetProfile.user_id) {
+  // 7. Notification
+  if (targetProfile?.user_id) {
     await emitNotification({
       recipientId: targetProfile.user_id,
       actorId: null,
       type: 'info',
-      title: 'Service Listing Submitted',
-      message: `Your service "${listing.title}" was submitted for review.`,
-      data: { serviceId: listing.id, status: 'pending' },
+      title: targetStatus === 'approved' ? 'Service Listing Published' : 'Service Listing Submitted',
+      message: targetStatus === 'approved'
+        ? `Your service "${listing.title}" is now live on the marketplace.`
+        : `Your service "${listing.title}" was submitted for review.`,
+      data: { serviceId: listing.id, status: targetStatus },
       preferenceKey: 'booking_requests',
       sendPush: true,
     });

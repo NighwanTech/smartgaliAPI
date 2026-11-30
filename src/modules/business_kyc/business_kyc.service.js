@@ -6,6 +6,8 @@ import BusinessCategoryKycRule from './business_kyc_rule.model.js';
 import BusinessDocument from './business_document.model.js';
 import User from '../user/user.model.js';
 import { isEphemeralMediaUrl } from '../business_product/business_product.service.js';
+import { emitNotification } from '../notification/notification.service.js';
+import { audit } from '../audit_log/audit_log.service.js';
 
 const DEFAULT_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
 
@@ -689,6 +691,47 @@ export const verifyBusinessDocument = async (
     updated_by: verifierId || null,
     updatedAt: new Date(),
   });
+
+  // Notify business owner + audit (non-blocking, matching Provider KYC parity)
+  try {
+    const business = await BusinessProfile.findOne({
+      where: { id: doc.business_id, is_deleted: false },
+      attributes: ['id', 'userId'],
+    });
+    if (business?.userId) {
+      const isVerified = normalizedStatus === 'verified';
+      const isRejected = normalizedStatus === 'rejected';
+      if (isVerified || isRejected) {
+        await emitNotification({
+          recipientId: business.userId,
+          actorId: verifierId || null,
+          type: isVerified ? 'info' : 'warning',
+          title: isVerified ? 'Business Document Verified' : 'Business Document Rejected',
+          message: isVerified
+            ? `Your business document has been verified.`
+            : `Your business document was rejected${admin_remark ? `: ${admin_remark}` : '. Please resubmit.'}.`,
+          data: {
+            documentId,
+            status: normalizedStatus,
+            businessId: doc.business_id,
+            profileRole: 'business',
+            targetRole: 'business',
+          },
+          preferenceKey: 'account_updates',
+          sendPush: true,
+        });
+      }
+    }
+    await audit({
+      actorId: verifierId || null,
+      action: 'BUSINESS_DOCUMENT_VERIFIED',
+      targetType: 'business_document',
+      targetId: documentId,
+      after: { status: normalizedStatus, admin_remark: admin_remark || null },
+    });
+  } catch (notifErr) {
+    console.error('[verifyBusinessDocument] Notification/audit failed:', notifErr.message);
+  }
 
   return doc.toJSON();
 };

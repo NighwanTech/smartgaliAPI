@@ -19,6 +19,8 @@ import {
   validateSubmittedKycDocuments,
   saveBusinessDocuments,
 } from '../business_kyc/business_kyc.service.js';
+import { emitNotification } from '../notification/notification.service.js';
+import { audit } from '../audit_log/audit_log.service.js';
 
 const serializeAvailabilityDays = (val) => {
   if (val === undefined || val === null) return null;
@@ -1489,6 +1491,65 @@ export const approveProfile = async (id, updated_by) => {
     updated_by,
     updatedAt: new Date(),
   });
+
+  // Auto-approve pending products that were blocked pre-approval
+  try {
+    const pendingProducts = await BusinessProduct.findAll({
+      where: { business_id: id, approval_status: 'pending', is_deleted: false },
+      attributes: ['id', 'approval_history'],
+    });
+    for (const product of pendingProducts) {
+      const history = Array.isArray(product.approval_history) ? [...product.approval_history] : [];
+      history.push({
+        action: 'approved',
+        adminId: updated_by || null,
+        notes: 'Auto-approved when business profile was verified',
+        timestamp: new Date().toISOString(),
+      });
+      await product.update({
+        approval_status: 'approved',
+        approval_history: history,
+        updatedAt: new Date(),
+      });
+    }
+    if (pendingProducts.length > 0) {
+      invalidateSearchQueryCache().catch(() => {});
+    }
+  } catch (prodErr) {
+    // Non-fatal: log but don't block profile approval
+    console.error('[approveProfile] Auto product approval failed:', prodErr.message);
+  }
+
+  // Notify business owner
+  try {
+    if (profile.userId) {
+      await emitNotification({
+        recipientId: profile.userId,
+        actorId: updated_by || null,
+        type: 'info',
+        title: 'Business Profile Approved',
+        message: 'Your business has been verified and is now live on SmartGali!',
+        data: {
+          businessId: id,
+          status: 'approved',
+          profileRole: 'business',
+          targetRole: 'business',
+        },
+        preferenceKey: 'account_updates',
+        sendPush: true,
+      });
+    }
+    await audit({
+      actorId: updated_by || null,
+      action: 'BUSINESS_PROFILE_APPROVED',
+      targetType: 'business_profile',
+      targetId: id,
+      after: { verification_status: 'approved', is_verified: true },
+    });
+  } catch (notifErr) {
+    console.error('[approveProfile] Notification/audit failed:', notifErr.message);
+  }
+
   invalidateSearchQueryCache().catch(() => {});
   return getProfileById(id, { _includePrivateKyc: true });
 };
@@ -1509,6 +1570,39 @@ export const rejectProfile = async (id, rejectRemarks, updated_by) => {
     updated_by,
     updatedAt: new Date(),
   });
+
+  // Notify business owner
+  try {
+    if (profile.userId) {
+      await emitNotification({
+        recipientId: profile.userId,
+        actorId: updated_by || null,
+        type: 'warning',
+        title: 'Business Profile Rejected',
+        message: rejectRemarks
+          ? `Your business verification was rejected: ${rejectRemarks}`
+          : 'Your business verification was rejected. Please review and resubmit your documents.',
+        data: {
+          businessId: id,
+          status: 'rejected',
+          profileRole: 'business',
+          targetRole: 'business',
+        },
+        preferenceKey: 'account_updates',
+        sendPush: true,
+      });
+    }
+    await audit({
+      actorId: updated_by || null,
+      action: 'BUSINESS_PROFILE_REJECTED',
+      targetType: 'business_profile',
+      targetId: id,
+      after: { verification_status: 'rejected', rejection_reason: rejectRemarks || null },
+    });
+  } catch (notifErr) {
+    console.error('[rejectProfile] Notification/audit failed:', notifErr.message);
+  }
+
   invalidateSearchQueryCache().catch(() => {});
   return getProfileById(id, { _includePrivateKyc: true });
 };

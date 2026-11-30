@@ -655,7 +655,13 @@ export const updateProduct = async (id, rawUpdateData, userId, isGlobalAdmin = f
 
   const cleanData = { ...updateData };
   if (product.approval_status === 'draft' && cleanData.status === 'active' && !cleanData.approval_status) {
-    cleanData.approval_status = 'approved';
+    // Check if parent business is verified — only then allow auto-approve
+    const parentBusiness = await BusinessProfile.findOne({
+      where: { id: product.business_id, is_deleted: false },
+      attributes: ['id', 'is_verified', 'verification_status'],
+    });
+    const isParentVerified = Boolean(parentBusiness?.is_verified);
+    cleanData.approval_status = (isGlobalAdmin || isParentVerified) ? 'approved' : 'pending';
   }
   // Non-admin users cannot self-approve pending/rejected products
   if (!isGlobalAdmin) {
@@ -1678,6 +1684,21 @@ const sortStoreCatalogItems = (items = [], sortParam = '', hasSearch = false) =>
 };
 
 export const getPublicProductsByBusiness = async (businessId, query = {}) => {
+  // Guard: parent shop must be verified, active, and not deleted for public storefront
+  const shopCheck = await BusinessProfile.findOne({
+    where: {
+      id: businessId,
+      is_deleted: false,
+      is_active: true,
+      [Op.or]: [
+        { is_verified: true },
+        { verification_status: { [Op.in]: ['verified', 'approved'] } },
+      ],
+    },
+    attributes: ['id'],
+  });
+  if (!shopCheck) return [];
+
   const where = {
     business_id: businessId,
     status: 'active',
@@ -2353,6 +2374,7 @@ export const getPublicSearchSuggestions = async (query = {}) => {
 /**
  * Public: Get single product details for customers/residents
  * Strips confidential merchant fields (cost price, profit margin, warehouse rack, audit logs)
+ * Guards: parent business must be active, verified, and not deleted.
  */
 export const getPublicProductById = async (id, query = {}) => {
   const product = await BusinessProduct.findOne({
@@ -2368,6 +2390,21 @@ export const getPublicProductById = async (id, query = {}) => {
   });
 
   if (!product) return null;
+
+  // Guard: parent shop must be verified, active, not deleted
+  const parentShop = await BusinessProfile.findOne({
+    where: {
+      id: product.business_id,
+      is_deleted: false,
+      is_active: true,
+      [Op.or]: [
+        { is_verified: true },
+        { verification_status: { [Op.in]: ['verified', 'approved'] } },
+      ],
+    },
+    attributes: ['id'],
+  });
+  if (!parentShop) return null;
 
   const plain = product.toJSON ? product.toJSON() : { ...product.dataValues };
 

@@ -1,4 +1,4 @@
-﻿import Notification from './notification.model.js';
+import Notification from './notification.model.js';
 import User from '../user/user.model.js';
 import UserProfile from '../userProfile/userProfile.model.js';
 import NotificationPreference from '../profile/notification_preference.model.js';
@@ -27,6 +27,125 @@ const serializeNotification = (n) => {
     isRead: !!n.is_read,
     createdAt: n.created_at,
   };
+};
+
+const parseNotificationDataObj = (rawData) => {
+  if (!rawData) return {};
+  if (typeof rawData === 'object' && !Array.isArray(rawData)) return rawData;
+  if (typeof rawData === 'string') {
+    try {
+      const parsed = JSON.parse(rawData);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch (_) {}
+  }
+  return {};
+};
+
+export const matchesNotificationScope = (n, { scope, businessId = null, providerId = null } = {}) => {
+  if (!scope) return true;
+  const normalizedScope = String(scope).trim().toLowerCase();
+  const data = parseNotificationDataObj(n?.data);
+  const type = String(n?.type || '').trim().toLowerCase();
+  const title = String(n?.title || '').trim().toLowerCase();
+  const prefKey = String(data.preferenceKey || '').trim().toLowerCase();
+  const explicitRole = String(
+    data.profileRole || data.targetRole || data.role || ''
+  ).trim().toLowerCase();
+  const rawBizId = data.businessId ?? data.business_id ?? null;
+  const rawProvId = data.providerId ?? data.provider_id ?? null;
+  const parsedBizId = rawBizId != null && rawBizId !== '' ? Number(rawBizId) : null;
+  const parsedProvId = rawProvId != null && rawProvId !== '' ? Number(rawProvId) : null;
+
+  if (normalizedScope === 'business') {
+    if (explicitRole && explicitRole !== 'business') return false;
+    if (data.isProvider === true) return false;
+    if (businessId != null && parsedBizId != null && Number(businessId) !== parsedBizId) return false;
+    if (parsedProvId != null && parsedBizId == null) return false;
+    if (
+      type.startsWith('booking') ||
+      type.startsWith('service_') ||
+      type.startsWith('provider') ||
+      type.startsWith('visitor') ||
+      type.startsWith('complaint') ||
+      type.startsWith('post_') ||
+      type.startsWith('society_') ||
+      type === 'alert' ||
+      type === 'document_verification'
+    ) {
+      return explicitRole === 'business' || parsedBizId != null;
+    }
+    return (
+      explicitRole === 'business' ||
+      parsedBizId != null ||
+      type.startsWith('business') ||
+      type === 'order' ||
+      type === 'new_order' ||
+      type === 'low_stock' ||
+      type === 'out_of_stock' ||
+      type === 'product_approval' ||
+      title.includes('business')
+    );
+  }
+
+  if (normalizedScope === 'provider') {
+    if (explicitRole && explicitRole !== 'provider') return false;
+    if (data.isProvider === false) return false;
+    if (providerId != null && parsedProvId != null && Number(providerId) !== parsedProvId) return false;
+    if (parsedBizId != null && parsedProvId == null) return false;
+    if (
+      type.startsWith('business') ||
+      type === 'order' ||
+      type === 'new_order' ||
+      type === 'low_stock' ||
+      type === 'out_of_stock' ||
+      type.startsWith('visitor') ||
+      type.startsWith('complaint') ||
+      type.startsWith('post_') ||
+      type.startsWith('society_') ||
+      type === 'alert'
+    ) {
+      return explicitRole === 'provider' || data.isProvider === true || parsedProvId != null;
+    }
+    return (
+      explicitRole === 'provider' ||
+      data.isProvider === true ||
+      parsedProvId != null ||
+      type.startsWith('provider') ||
+      type.startsWith('booking') ||
+      type.startsWith('service_') ||
+      type === 'document_verification' ||
+      type.startsWith('payout') ||
+      type.startsWith('settlement') ||
+      prefKey === 'booking_requests' ||
+      prefKey === 'job_reminders' ||
+      prefKey === 'booking_status' ||
+      prefKey === 'customer_reviews' ||
+      prefKey === 'service_reviews' ||
+      prefKey === 'settlements_payouts' ||
+      title.includes('provider')
+    );
+  }
+
+  if (normalizedScope === 'resident') {
+    if (explicitRole === 'business' || explicitRole === 'provider') return false;
+    if (data.isProvider === true) return false;
+    if (
+      type.startsWith('business_') ||
+      type === 'new_order' ||
+      type === 'low_stock' ||
+      type === 'out_of_stock' ||
+      type === 'product_approval' ||
+      type === 'booking_request' ||
+      type === 'booking_payment_received' ||
+      type === 'provider_verified' ||
+      type === 'document_verification'
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  return true;
 };
 
 const preferenceColumns = new Set([
@@ -203,6 +322,9 @@ export const getUserNotifications = async (userId, {
   limit = 20,
   unreadOnly = false,
   types = null,       // NEW: category filter e.g. ['alert','system','reminder']
+  scope = null,       // 'business' | 'provider' | 'resident'
+  businessId = null,
+  providerId = null,
 } = {}) => {
   const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 50);
   const safePage = Math.max(Number(page) || 1, 1);
@@ -212,6 +334,45 @@ export const getUserNotifications = async (userId, {
   if (unreadOnly) where.is_read = false;
   if (Array.isArray(types) && types.length > 0) {
     where.type = types;
+  }
+
+  if (scope) {
+    const scopeOpts = {
+      scope,
+      businessId: businessId != null && businessId !== '' ? Number(businessId) : null,
+      providerId: providerId != null && providerId !== '' ? Number(providerId) : null,
+    };
+    const allRows = await Notification.findAll({
+      where: { user_id: userId, is_deleted: false },
+      order: [['created_at', 'DESC'], ['id', 'DESC']],
+      limit: 250,
+    });
+    const scopedAll = allRows
+      .map(serializeNotification)
+      .filter((item) => matchesNotificationScope(item, scopeOpts));
+    const scopedUnreadCount = scopedAll.filter((item) => !item.isRead).length;
+
+    let filtered = scopedAll;
+    if (unreadOnly) {
+      filtered = filtered.filter((item) => !item.isRead);
+    }
+    if (Array.isArray(types) && types.length > 0) {
+      const allowedTypes = new Set(types.map((t) => String(t).trim().toLowerCase()));
+      filtered = filtered.filter((item) => allowedTypes.has(String(item.type).toLowerCase()));
+    }
+
+    const total = filtered.length;
+    const pagedItems = filtered.slice(offset, offset + safeLimit);
+    return {
+      items: pagedItems,
+      unreadCount: scopedUnreadCount,
+      pagination: {
+        page: safePage,
+        limit: safeLimit,
+        total,
+        totalPages: Math.ceil(total / safeLimit) || 1,
+      },
+    };
   }
 
   const { rows, count } = await Notification.findAndCountAll({
@@ -238,7 +399,22 @@ export const getUserNotifications = async (userId, {
 };
 
 /** Lightweight unread counter used by the notification bell badge poller. */
-export const getUnreadCount = async (userId) => {
+export const getUnreadCount = async (userId, { scope = null, businessId = null, providerId = null } = {}) => {
+  if (scope) {
+    const scopeOpts = {
+      scope,
+      businessId: businessId != null && businessId !== '' ? Number(businessId) : null,
+      providerId: providerId != null && providerId !== '' ? Number(providerId) : null,
+    };
+    const unreadRows = await Notification.findAll({
+      where: { user_id: userId, is_deleted: false, is_read: false },
+      order: [['created_at', 'DESC'], ['id', 'DESC']],
+      limit: 250,
+    });
+    return unreadRows
+      .map(serializeNotification)
+      .filter((item) => matchesNotificationScope(item, scopeOpts)).length;
+  }
   return await Notification.count({
     where: { user_id: userId, is_deleted: false, is_read: false },
   });
