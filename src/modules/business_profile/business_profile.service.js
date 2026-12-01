@@ -458,11 +458,18 @@ export const formatBusinessProfile = (instance, extras = {}) => {
     society_name: extras.society_name ?? p.society_name ?? null,
     latitude: lat,
     longitude: lng,
-    coverage_scope: p.coverage_scope || 'PUBLIC',
-    default_radius_km:
-      p.default_radius_km !== null && p.default_radius_km !== undefined
+    coverage_scope: p.coverage_scope || null,
+    default_radius_km: (() => {
+      const activeAreaRadius = coverageAreas.find(
+        (a) => a.is_active !== false && a.resolved_radius_km !== null && a.resolved_radius_km !== undefined
+      )?.resolved_radius_km;
+      if (activeAreaRadius !== null && activeAreaRadius !== undefined) {
+        return Number(activeAreaRadius);
+      }
+      return p.default_radius_km !== null && p.default_radius_km !== undefined
         ? Number(p.default_radius_km)
-        : 10.0,
+        : null;
+    })(),
     is_verified: Boolean(p.is_verified),
     approval_status: Boolean(p.is_verified)
       ? 'approved'
@@ -654,15 +661,56 @@ export const createProfile = async (profileData) => {
     });
   }
 
+  let reusableStub = null;
+  if (mapped.userId && mapped.verification_status !== 'draft') {
+    const candidateStub = await BusinessProfile.findOne({
+      where: { userId: mapped.userId, is_deleted: false },
+      order: [['id', 'DESC']],
+    });
+    if (candidateStub) {
+      const stubStatus = String(candidateStub.verification_status || '').toLowerCase();
+      const isStubRow =
+        stubStatus === 'draft' ||
+        stubStatus === 'not_submitted' ||
+        (!candidateStub.is_verified &&
+          !candidateStub.submitted_at &&
+          !candidateStub.terms_accepted &&
+          !candidateStub.bank_account_number &&
+          !candidateStub.category_id);
+      if (isStubRow) {
+        const docCount = await BusinessDocument.count({
+          where: { business_id: candidateStub.id, is_deleted: false },
+        });
+        if (docCount === 0) {
+          reusableStub = candidateStub;
+        }
+      }
+    }
+  }
+
   const createdId = await sequelize.transaction(async (t) => {
-    const profile = await BusinessProfile.create(
-      {
-        ...mapped,
-        created_at: new Date(),
-        updatedAt: new Date(),
-      },
-      { transaction: t }
-    );
+    let profile;
+    if (reusableStub) {
+      await reusableStub.update(
+        {
+          ...mapped,
+          is_verified: false,
+          submitted_at: mapped.submitted_at || new Date(),
+          updatedAt: new Date(),
+        },
+        { transaction: t }
+      );
+      profile = reusableStub;
+    } else {
+      profile = await BusinessProfile.create(
+        {
+          ...mapped,
+          created_at: new Date(),
+          updatedAt: new Date(),
+        },
+        { transaction: t }
+      );
+    }
 
     if (validatedDocs.length > 0) {
       await saveBusinessDocuments(profile.id, actorId, validatedDocs, { transaction: t });

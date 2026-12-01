@@ -103,6 +103,7 @@ router.post('/bulk-status', productController.bulkUpdateStatus);
  */
 router.get('/:id', requireProductOwnership, productController.getProductById);
 router.put('/:id', requireProductOwnership, productController.updateProduct);
+router.patch('/:id/pricing', requireProductOwnership, productController.updateProductPricing);
 router.delete('/:id', requireProductOwnership, productController.deleteProduct);
 router.patch('/:id/stock', requireProductOwnership, productController.adjustStock);
 

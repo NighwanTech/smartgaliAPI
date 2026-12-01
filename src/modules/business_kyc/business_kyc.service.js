@@ -1,6 +1,7 @@
 import { Op } from 'sequelize';
 import sequelize from '../../config/db.js';
 import BusinessProfile from '../business_profile/business_profile.model.js';
+import BusinessCoverageArea from '../business_profile/business_coverage_area.model.js';
 import BusinessCategory from '../business_category/business_category.model.js';
 import BusinessCategoryKycRule from './business_kyc_rule.model.js';
 import BusinessDocument from './business_document.model.js';
@@ -852,6 +853,8 @@ export const listApplicationsForAdmin = async ({ status, category_id, search } =
   const where = { is_deleted: false };
   if (status && status !== 'all') {
     where.verification_status = String(status).toLowerCase();
+  } else {
+    where.verification_status = { [Op.notIn]: ['draft', 'not_submitted'] };
   }
   if (category_id) {
     where.category_id = Number(category_id);
@@ -878,33 +881,73 @@ export const listApplicationsForAdmin = async ({ status, category_id, search } =
         where: { is_deleted: false },
         required: false,
       },
+      {
+        model: BusinessCoverageArea,
+        as: 'coverageAreas',
+        where: { is_deleted: false, is_active: true },
+        required: false,
+      },
     ],
     order: [['id', 'DESC']],
     limit: 100,
   });
 
-  return profiles.map((p) => {
+  return profiles
+    .filter((p) => {
+      const j = p.toJSON();
+      const docLen = Array.isArray(j.documents) ? j.documents.length : 0;
+      const vs = String(j.verification_status || '').toLowerCase();
+      if (vs === 'draft' || vs === 'not_submitted') return false;
+      const isUnsubmittedStub =
+        !j.is_verified &&
+        !j.submitted_at &&
+        !j.terms_accepted &&
+        !j.bank_account_number &&
+        !j.category_id &&
+        docLen === 0;
+      return !isUnsubmittedStub;
+    })
+    .map((p) => {
     const j = p.toJSON();
     const sortedDocs = (Array.isArray(j.documents) ? [...j.documents] : []).sort((a, b) => {
       const layerRank = (val) => (String(val || '').toLowerCase() === 'common' ? 0 : 1);
       const diff = layerRank(a.layer) - layerRank(b.layer);
       return diff !== 0 ? diff : Number(a.id || 0) - Number(b.id || 0);
     });
+    const sortedCoverageAreas = (Array.isArray(j.coverageAreas) ? [...j.coverageAreas] : []).sort(
+      (a, b) => Number(a.display_order || 0) - Number(b.display_order || 0) || Number(a.id || 0) - Number(b.id || 0)
+    );
+    const primaryRadiusArea =
+      sortedCoverageAreas.find(
+        (a) => String(a.coverage_method || '').toUpperCase() === 'RADIUS' && a.resolved_radius_km != null
+      ) ||
+      sortedCoverageAreas.find((a) => a.resolved_radius_km != null && Number(a.resolved_radius_km) > 0) ||
+      null;
+    const rawRadius =
+      primaryRadiusArea?.resolved_radius_km ??
+      (j.default_radius_km !== null && j.default_radius_km !== undefined ? j.default_radius_km : null);
+    const parsedRadius = rawRadius !== null && rawRadius !== undefined ? Number(rawRadius) : null;
+
     return {
       id: j.id,
       business_name: j.businessName,
       category_id: j.category_id,
       category: j.category?.name || j.serviceCategory || 'General',
-      owner_name: j.owner_name || j.user?.userName || 'Business Owner',
+      owner_name: j.owner_name || j.user?.userName || null,
       phone: j.phone || j.user?.phone || '',
       email: j.email || j.user?.email || '',
       address: j.address || '',
       locality_name: j.locality_name || '',
       city_name: j.city_name || '',
       pincode: j.pincode || '',
-      latitude: j.latitude ? Number(j.latitude) : 25.5941,
-      longitude: j.longitude ? Number(j.longitude) : 85.1376,
-      logo_url: j.logo_url || null,
+      latitude: j.latitude !== null && j.latitude !== undefined ? Number(j.latitude) : null,
+      longitude: j.longitude !== null && j.longitude !== undefined ? Number(j.longitude) : null,
+      coverage_scope: j.coverage_scope || null,
+      default_radius_km: parsedRadius !== null && Number.isFinite(parsedRadius) ? parsedRadius : null,
+      coverage_areas: sortedCoverageAreas,
+      operating_hours: j.operatingHours || null,
+      logo_url: j.logo_url || j.bannerUrl || null,
+      banner_url: j.bannerUrl || null,
       legal_entity_type: j.legal_entity_type || 'proprietorship',
       pan_number: j.pan_number || null,
       gstin: j.gstin || null,

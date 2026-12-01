@@ -88,7 +88,7 @@ const ServiceProviderProfile = sequelize.define('ServiceProviderProfile', {
   },
   verification_status: {
     type: DataTypes.STRING(50),
-    defaultValue: 'underReview',
+    defaultValue: 'notSubmitted',
   },
   rating: {
     type: DataTypes.DECIMAL(3, 2),
@@ -104,7 +104,7 @@ const ServiceProviderProfile = sequelize.define('ServiceProviderProfile', {
   },
   is_online: {
     type: DataTypes.BOOLEAN,
-    defaultValue: true,
+    defaultValue: false,
   },
   service_area: {
     type: DataTypes.TEXT,

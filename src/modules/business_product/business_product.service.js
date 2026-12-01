@@ -7,6 +7,7 @@ import BusinessProfile from '../business_profile/business_profile.model.js';
 import BusinessCoverageArea from '../business_profile/business_coverage_area.model.js';
 import SocietyBusinessAccess from '../business_profile/society_business_access.model.js';
 import businessCoverageService from '../business_profile/business_coverage.service.js';
+import { emitNotification } from '../notification/notification.service.js';
 import {
   normalizeText,
   parseStringList,
@@ -52,13 +53,72 @@ const deriveStockStatus = (trackInventory, availableQty, threshold = 5) => {
   return 'in_stock';
 };
 
+const round2Price = (val) => Math.round((Number(val || 0) + Number.EPSILON) * 100) / 100;
+
+const computeDiscountSummary = (mrp, sellingPrice) => {
+  const cleanMrp = round2Price(mrp);
+  const cleanSp = round2Price(sellingPrice);
+  if (cleanMrp > 0 && cleanSp >= 0 && cleanMrp > cleanSp) {
+    return {
+      discount_type: 'percentage',
+      discount_value: round2Price(((cleanMrp - cleanSp) / cleanMrp) * 100),
+    };
+  }
+  return {
+    discount_type: 'percentage',
+    discount_value: 0,
+  };
+};
+
+const sanitizeBulkPricingTiers = (rawTiers, baseSellingPrice = 0) => {
+  const list = parseJsonArray(rawTiers).filter((b) => b && typeof b === 'object');
+  const byQty = new Map();
+  const refPrice = parseFloat(baseSellingPrice) || 0;
+
+  for (const tier of list) {
+    const minQty = parseInt(tier.min_qty ?? tier.minQty ?? 0, 10);
+    if (!Number.isFinite(minQty) || minQty < 2) continue;
+
+    const rawFixed = tier.fixed_price ?? tier.fixedPrice;
+    const rawPct = tier.discount_percent ?? tier.discountPercent;
+    const fixed = rawFixed !== undefined && rawFixed !== null && rawFixed !== ''
+      ? parseFloat(rawFixed)
+      : null;
+    const pct = rawPct !== undefined && rawPct !== null && rawPct !== ''
+      ? parseFloat(rawPct)
+      : 0;
+
+    if (fixed !== null && (!Number.isFinite(fixed) || fixed <= 0)) {
+      continue;
+    }
+    if (fixed !== null && refPrice > 0 && fixed >= refPrice) {
+      throw new Error(`Bulk tier (${minQty}+ qty) fixed price (${fixed}) must be less than selling price (${refPrice}).`);
+    }
+    if (fixed === null && (!Number.isFinite(pct) || pct <= 0 || pct >= 100)) {
+      continue;
+    }
+
+    const normalizedPct = (fixed !== null && refPrice > 0)
+      ? round2Price(((refPrice - fixed) / refPrice) * 100)
+      : round2Price(pct);
+
+    byQty.set(minQty, {
+      min_qty: minQty,
+      discount_percent: normalizedPct,
+      fixed_price: fixed !== null ? round2Price(fixed) : null,
+    });
+  }
+
+  return Array.from(byQty.values()).sort((a, b) => a.min_qty - b.min_qty);
+};
+
 /**
  * Calculate profit margin
  */
 const calculateProfitMargin = (sellingPrice, costPrice) => {
   const sp = parseFloat(sellingPrice) || 0;
   const cp = parseFloat(costPrice);
-  if (!cp || isNaN(cp) || sp <= 0) return null;
+  if (cp === null || cp === undefined || isNaN(cp) || cp < 0 || sp <= 0) return null;
   const margin = ((sp - cp) / sp) * 100;
   return parseFloat(margin.toFixed(2));
 };
@@ -257,19 +317,39 @@ export const validateAndSanitizeProductPayload = async (raw, isUpdate = false, p
 
   // 2. Pricing validation
   if (data.mrp !== undefined || data.selling_price !== undefined) {
-    let mrp = data.mrp !== undefined ? parseFloat(data.mrp) : 0;
+    const rawMrp =
+      data.mrp !== undefined && data.mrp !== null && data.mrp !== ''
+        ? parseFloat(data.mrp)
+        : NaN;
     let sellingPrice = data.selling_price !== undefined ? parseFloat(data.selling_price) : 0;
     if (isNaN(sellingPrice) || sellingPrice < 0) sellingPrice = 0;
-    if (isNaN(mrp) || mrp <= 0) mrp = sellingPrice;
+    if (Number.isFinite(rawMrp) && rawMrp > 0 && sellingPrice > rawMrp) {
+      throw new Error('Selling price cannot exceed MRP.');
+    }
+    let mrp = Number.isFinite(rawMrp) && rawMrp > 0 ? rawMrp : sellingPrice;
     if (sellingPrice > mrp) {
       mrp = sellingPrice;
     }
-    data.mrp = mrp;
-    data.selling_price = sellingPrice;
+    data.mrp = round2Price(mrp);
+    data.selling_price = round2Price(sellingPrice);
+    const discountMeta = computeDiscountSummary(data.mrp, data.selling_price);
+    data.discount_type = discountMeta.discount_type;
+    data.discount_value = discountMeta.discount_value;
+
     if (data.cost_price !== undefined && data.cost_price !== null) {
       const cp = parseFloat(data.cost_price);
-      data.cost_price = isNaN(cp) || cp < 0 ? null : cp;
+      data.cost_price = isNaN(cp) || cp < 0 ? null : round2Price(cp);
     }
+    if (data.min_selling_price !== undefined && data.min_selling_price !== null) {
+      const msp = parseFloat(data.min_selling_price);
+      data.min_selling_price = isNaN(msp) || msp < 0 ? null : round2Price(msp);
+      if (data.min_selling_price !== null && data.selling_price < data.min_selling_price) {
+        throw new Error(`Selling price (${data.selling_price}) cannot be below Minimum Selling Price (${data.min_selling_price}).`);
+      }
+    }
+  } else if (data.min_selling_price !== undefined && data.min_selling_price !== null) {
+    const msp = parseFloat(data.min_selling_price);
+    data.min_selling_price = isNaN(msp) || msp < 0 ? null : round2Price(msp);
   }
 
   // 3. Media & JSON array fields (satisfy MariaDB json_valid check constraints)
@@ -296,12 +376,16 @@ export const validateAndSanitizeProductPayload = async (raw, isUpdate = false, p
     data.search_keywords = parseJsonArray(data.search_keywords).map((k) => String(k).trim()).filter(Boolean);
   }
   if (data.bulk_pricing !== undefined) {
-    data.bulk_pricing = parseJsonArray(data.bulk_pricing).filter((b) => b && typeof b === 'object');
+    data.bulk_pricing = sanitizeBulkPricingTiers(data.bulk_pricing, data.selling_price ?? 0);
   }
 
   if (data.video_url !== undefined && data.video_url !== null) {
     data.video_url = String(data.video_url).trim();
-    if (data.video_url.length === 0) data.video_url = null;
+    if (data.video_url.length === 0) {
+      data.video_url = null;
+    } else if (isEphemeralMediaUrl(data.video_url)) {
+      throw new Error('Temporary local or browser blob video paths cannot be saved directly. Upload the video or paste a valid URL.');
+    }
   }
 
   // 4. Dynamic & Custom Specifications (attributes)
@@ -348,11 +432,28 @@ export const validateAndSanitizeProductPayload = async (raw, isUpdate = false, p
         }
         seenSkus.add(vSku.toLowerCase());
 
-        const vMrp = parseFloat(v.mrp) || parseFloat(data.mrp) || 0;
-        const vSp = parseFloat(v.selling_price ?? v.sellingPrice) || parseFloat(data.selling_price) || 0;
-        if (vMrp > 0 && vSp > vMrp) {
-          throw new Error(`Variant "${v.name || vSku}" selling price (${vSp}) cannot exceed MRP (${vMrp}).`);
+        const explicitVarMrp = v.mrp !== undefined && v.mrp !== null && v.mrp !== '' ? parseFloat(v.mrp) : NaN;
+        const rawVarSp = v.selling_price ?? v.sellingPrice;
+        const parsedVarSp = rawVarSp !== undefined && rawVarSp !== null && rawVarSp !== ''
+          ? parseFloat(rawVarSp)
+          : (parseFloat(data.selling_price) || 0);
+        const vSp = round2Price(Math.max(0, isNaN(parsedVarSp) ? 0 : parsedVarSp));
+
+        let vMrp = !isNaN(explicitVarMrp) && explicitVarMrp > 0
+          ? round2Price(explicitVarMrp)
+          : round2Price(Math.max(parseFloat(data.mrp) || 0, vSp));
+
+        if (!isNaN(explicitVarMrp) && explicitVarMrp > 0 && vSp > vMrp) {
+          throw new Error(`Variant "${v.value || v.name || vSku}" selling price (${vSp}) cannot exceed MRP (${vMrp}).`);
         }
+
+        const rawVarCp = v.cost_price ?? v.costPrice;
+        const parsedVarCp = rawVarCp !== undefined && rawVarCp !== null && rawVarCp !== ''
+          ? parseFloat(rawVarCp)
+          : null;
+        const vCp = parsedVarCp !== null && !isNaN(parsedVarCp) && parsedVarCp >= 0
+          ? round2Price(parsedVarCp)
+          : null;
 
         return {
           id: v.id || `var-${Date.now()}-${idx}`,
@@ -362,7 +463,7 @@ export const validateAndSanitizeProductPayload = async (raw, isUpdate = false, p
           image: v.image || null,
           mrp: vMrp,
           selling_price: vSp,
-          cost_price: v.cost_price !== undefined ? parseFloat(v.cost_price) : null,
+          cost_price: vCp,
           stock: Math.max(0, parseInt(v.stock, 10) || 0),
           barcode: v.barcode ? String(v.barcode).trim() : null,
           status: v.status || 'active',
@@ -644,8 +745,19 @@ export const updateProduct = async (id, rawUpdateData, userId, isGlobalAdmin = f
 
   const updateData = await validateAndSanitizeProductPayload(rawUpdateData, true, id);
 
-  const sellingPrice = updateData.selling_price !== undefined ? parseFloat(updateData.selling_price) : product.selling_price;
-  const costPrice = updateData.cost_price !== undefined ? parseFloat(updateData.cost_price) : product.cost_price;
+  const sellingPrice = updateData.selling_price !== undefined ? parseFloat(updateData.selling_price) : parseFloat(product.selling_price);
+  const mrpPrice = updateData.mrp !== undefined ? parseFloat(updateData.mrp) : parseFloat(product.mrp);
+  const effectiveMrp = mrpPrice > 0 ? Math.max(mrpPrice, sellingPrice) : sellingPrice;
+  const costPrice = updateData.cost_price !== undefined
+    ? (updateData.cost_price === null ? null : parseFloat(updateData.cost_price))
+    : (product.cost_price !== null ? parseFloat(product.cost_price) : null);
+  const minSellingPrice = updateData.min_selling_price !== undefined
+    ? updateData.min_selling_price
+    : (product.min_selling_price !== null ? parseFloat(product.min_selling_price) : null);
+  if (minSellingPrice !== null && !isNaN(minSellingPrice) && sellingPrice < minSellingPrice) {
+    throw new Error(`Selling price (${sellingPrice}) cannot be below Minimum Selling Price (${minSellingPrice}).`);
+  }
+  const discountMeta = computeDiscountSummary(effectiveMrp, sellingPrice);
   const trackInventory = updateData.track_inventory !== undefined ? updateData.track_inventory : product.track_inventory;
   const availableQty = updateData.available_quantity !== undefined ? parseInt(updateData.available_quantity, 10) : product.available_quantity;
   const lowStockThreshold = updateData.low_stock_threshold !== undefined ? parseInt(updateData.low_stock_threshold, 10) : product.low_stock_threshold;
@@ -654,6 +766,13 @@ export const updateProduct = async (id, rawUpdateData, userId, isGlobalAdmin = f
   const profitMargin = calculateProfitMargin(sellingPrice, costPrice);
 
   const cleanData = { ...updateData };
+  if (rawUpdateData.bulk_pricing !== undefined) {
+    cleanData.bulk_pricing = sanitizeBulkPricingTiers(rawUpdateData.bulk_pricing, sellingPrice);
+  }
+  cleanData.mrp = round2Price(effectiveMrp);
+  cleanData.selling_price = round2Price(sellingPrice);
+  cleanData.discount_type = discountMeta.discount_type;
+  cleanData.discount_value = discountMeta.discount_value;
   if (product.approval_status === 'draft' && cleanData.status === 'active' && !cleanData.approval_status) {
     // Check if parent business is verified — only then allow auto-approve
     const parentBusiness = await BusinessProfile.findOne({
@@ -699,6 +818,35 @@ export const updateProduct = async (id, rawUpdateData, userId, isGlobalAdmin = f
   return await getProductById(id);
 };
 
+const notifyProductModeration = async (product, adminUserId, status, rejectionReason = null) => {
+  try {
+    const biz = await BusinessProfile.findOne({
+      where: { id: product.business_id, is_deleted: false },
+      attributes: ['id', 'userId'],
+    });
+    if (!biz?.userId) return;
+    const approved = status === 'approved';
+    await emitNotification({
+      recipientId: biz.userId,
+      actorId: adminUserId || null,
+      type: 'product_approval',
+      title: approved ? 'Product Approved by Admin' : 'Product Needs Updates',
+      message: approved
+        ? `${product.name} has been approved and is now live on your storefront!`
+        : `${product.name} was rejected: ${rejectionReason || 'Please review marketplace guidelines.'}`,
+      data: {
+        profileRole: 'business',
+        targetRole: 'business',
+        businessId: product.business_id,
+        productId: product.id,
+        status,
+      },
+      preferenceKey: 'account_updates',
+      sendPush: true,
+    });
+  } catch (_) {}
+};
+
 /**
  * Admin: Approve a product
  */
@@ -729,6 +877,7 @@ export const approveProduct = async (productId, adminUserId, notes = null) => {
   });
 
   invalidateSearchQueryCache().catch(() => {});
+  await notifyProductModeration(product, adminUserId, 'approved');
   return product;
 };
 
@@ -761,6 +910,7 @@ export const rejectProduct = async (productId, adminUserId, reason) => {
   });
 
   invalidateSearchQueryCache().catch(() => {});
+  await notifyProductModeration(product, adminUserId, 'rejected', product.rejection_reason);
   return product;
 };
 
@@ -1091,8 +1241,202 @@ export const restoreStockOnReturn = async (
   }
 };
 
+const computeAdjustedPricingState = (product, patch = {}) => {
+  const currentMrp = parseFloat(product.mrp) || 0;
+  const currentSp = parseFloat(product.selling_price) || 0;
+  const currentCp = product.cost_price != null ? parseFloat(product.cost_price) : null;
+  const currentMsp = product.min_selling_price != null ? parseFloat(product.min_selling_price) : null;
+
+  const percentAdj = patch.percent_adjustment ?? patch.percent_change ?? patch.percentChange;
+  const hasPercentAdj = percentAdj !== undefined && percentAdj !== null && !isNaN(parseFloat(percentAdj)) && parseFloat(percentAdj) !== 0;
+  const pctFactor = hasPercentAdj ? 1 + (parseFloat(percentAdj) / 100) : 1;
+
+  let nextSp = patch.selling_price !== undefined && patch.selling_price !== null && patch.selling_price !== ''
+    ? parseFloat(patch.selling_price)
+    : (hasPercentAdj ? round2Price(Math.max(0, currentSp * pctFactor)) : currentSp);
+
+  if (isNaN(nextSp) || nextSp < 0) nextSp = currentSp;
+  nextSp = round2Price(nextSp);
+
+  let nextMrp = patch.mrp !== undefined && patch.mrp !== null && patch.mrp !== ''
+    ? parseFloat(patch.mrp)
+    : (hasPercentAdj && currentMrp > 0 ? round2Price(Math.max(currentMrp * pctFactor, nextSp)) : currentMrp);
+
+  if (isNaN(nextMrp) || nextMrp <= 0) nextMrp = nextSp;
+  if (patch.mrp !== undefined && patch.mrp !== null && patch.mrp !== '' && patch.selling_price !== undefined && nextSp > nextMrp) {
+    throw new Error(`Selling price (${nextSp}) cannot exceed MRP (${nextMrp}).`);
+  }
+  if (nextSp > nextMrp) {
+    nextMrp = nextSp;
+  }
+  nextMrp = round2Price(nextMrp);
+
+  const nextCp = patch.cost_price !== undefined
+    ? (patch.cost_price === null || patch.cost_price === '' ? null : round2Price(Math.max(0, parseFloat(patch.cost_price) || 0)))
+    : currentCp;
+
+  const nextMsp = patch.min_selling_price !== undefined
+    ? (patch.min_selling_price === null || patch.min_selling_price === '' ? null : round2Price(Math.max(0, parseFloat(patch.min_selling_price) || 0)))
+    : currentMsp;
+
+  if (nextMsp !== null && !isNaN(nextMsp) && nextSp < nextMsp) {
+    if (patch.respect_min_price) {
+      nextSp = nextMsp;
+      if (nextSp > nextMrp) nextMrp = nextSp;
+    } else {
+      throw new Error(`Selling price (${nextSp}) cannot be below Minimum Selling Price (${nextMsp}) for "${product.name}".`);
+    }
+  }
+
+  const nextGst = patch.gst_slab !== undefined && patch.gst_slab !== null && patch.gst_slab !== ''
+    ? round2Price(Math.max(0, parseFloat(patch.gst_slab) || 0))
+    : parseFloat(product.gst_slab || 0);
+
+  const nextTaxInc = patch.tax_inclusive !== undefined
+    ? Boolean(patch.tax_inclusive)
+    : product.tax_inclusive !== false;
+
+  const nextHsn = patch.hsn_code !== undefined
+    ? (String(patch.hsn_code || '').trim() || null)
+    : product.hsn_code;
+
+  const existingVariants = Array.isArray(product.variants) ? [...product.variants] : [];
+  let nextVariants = existingVariants;
+
+  if (Array.isArray(patch.variants)) {
+    const existingById = new Map(existingVariants.map((v) => [String(v?.id || ''), v]));
+    const existingBySku = new Map(existingVariants.map((v) => [String(v?.sku || '').toLowerCase(), v]));
+    const seenSkus = new Set();
+
+    nextVariants = patch.variants.map((rawVar, idx) => {
+      const baseExisting = existingById.get(String(rawVar.id || ''))
+        || existingBySku.get(String(rawVar.sku || '').toLowerCase())
+        || {};
+      const vSku = rawVar.sku ? String(rawVar.sku).trim() : (baseExisting.sku || `${product.sku}-V${idx + 1}`);
+      if (seenSkus.has(vSku.toLowerCase())) {
+        throw new Error(`Duplicate variant SKU detected: "${vSku}".`);
+      }
+      seenSkus.add(vSku.toLowerCase());
+
+      const vSpRaw = rawVar.selling_price ?? rawVar.sellingPrice ?? baseExisting.selling_price ?? nextSp;
+      const vSp = round2Price(Math.max(0, parseFloat(vSpRaw) || 0));
+      const explicitVMrp = rawVar.mrp !== undefined && rawVar.mrp !== null && rawVar.mrp !== ''
+        ? parseFloat(rawVar.mrp)
+        : (baseExisting.mrp != null ? parseFloat(baseExisting.mrp) : NaN);
+      let vMrp = !isNaN(explicitVMrp) && explicitVMrp > 0 ? round2Price(explicitVMrp) : Math.max(nextMrp, vSp);
+      if (rawVar.mrp !== undefined && rawVar.mrp !== null && rawVar.mrp !== '' && vSp > vMrp) {
+        throw new Error(`Variant "${rawVar.value || baseExisting.value || vSku}" selling price (${vSp}) cannot exceed MRP (${vMrp}).`);
+      }
+      if (vSp > vMrp) vMrp = vSp;
+
+      const vCpRaw = rawVar.cost_price ?? rawVar.costPrice;
+      const vCp = vCpRaw !== undefined
+        ? (vCpRaw === null || vCpRaw === '' ? null : round2Price(Math.max(0, parseFloat(vCpRaw) || 0)))
+        : (baseExisting.cost_price ?? nextCp);
+
+      const vStock = rawVar.stock !== undefined
+        ? Math.max(0, parseInt(rawVar.stock, 10) || 0)
+        : Math.max(0, parseInt(baseExisting.stock ?? 0, 10) || 0);
+
+      return {
+        id: rawVar.id || baseExisting.id || `var-${Date.now()}-${idx}`,
+        name: rawVar.name ?? baseExisting.name ?? '',
+        value: rawVar.value ?? baseExisting.value ?? '',
+        sku: vSku,
+        image: rawVar.image !== undefined ? rawVar.image : (baseExisting.image || null),
+        mrp: round2Price(vMrp),
+        selling_price: vSp,
+        cost_price: vCp,
+        stock: vStock,
+        barcode: rawVar.barcode !== undefined ? rawVar.barcode : (baseExisting.barcode || null),
+        status: rawVar.status || baseExisting.status || 'active',
+        attributes: rawVar.attributes && typeof rawVar.attributes === 'object'
+          ? rawVar.attributes
+          : (baseExisting.attributes || {}),
+      };
+    });
+  } else if (existingVariants.length > 0 && (patch.sync_variants || hasPercentAdj)) {
+    nextVariants = existingVariants.map((v) => {
+      const oldVarSp = parseFloat(v.selling_price ?? v.sellingPrice ?? currentSp) || currentSp;
+      const oldVarMrp = parseFloat(v.mrp ?? currentMrp) || oldVarSp;
+      let vSp = patch.sync_variants
+        ? nextSp
+        : round2Price(Math.max(0, oldVarSp * pctFactor));
+      if (nextMsp !== null && !isNaN(nextMsp) && vSp < nextMsp && patch.respect_min_price) {
+        vSp = nextMsp;
+      }
+      let vMrp = patch.sync_variants
+        ? nextMrp
+        : round2Price(Math.max(oldVarMrp * pctFactor, vSp));
+      if (vSp > vMrp) vMrp = vSp;
+      return {
+        ...v,
+        mrp: round2Price(vMrp),
+        selling_price: round2Price(vSp),
+        cost_price: nextCp !== null && patch.sync_variants ? nextCp : (v.cost_price ?? null),
+      };
+    });
+  }
+
+  const nextBulkPricing = patch.bulk_pricing !== undefined
+    ? sanitizeBulkPricingTiers(patch.bulk_pricing, nextSp)
+    : sanitizeBulkPricingTiers(product.bulk_pricing || [], nextSp);
+
+  const discountMeta = computeDiscountSummary(nextMrp, nextSp);
+  const profitMargin = calculateProfitMargin(nextSp, nextCp);
+
+  return {
+    mrp: nextMrp,
+    selling_price: nextSp,
+    cost_price: nextCp,
+    min_selling_price: nextMsp,
+    gst_slab: nextGst,
+    tax_inclusive: nextTaxInc,
+    hsn_code: nextHsn,
+    discount_type: discountMeta.discount_type,
+    discount_value: discountMeta.discount_value,
+    profit_margin: profitMargin,
+    bulk_pricing: nextBulkPricing,
+    has_variants: nextVariants.length > 0 ? true : Boolean(product.has_variants),
+    variants: nextVariants,
+  };
+};
+
 /**
- * Bulk action on products (publish, unpublish, archive, delete, update_category)
+ * Enterprise atomic rate & price management update for a single product
+ * (base MRP/selling/cost/floor rate, GST, bulk quantity slabs, and variant rate matrix).
+ */
+export const updateProductPricing = async (id, rawPricing = {}, userId = null) => {
+  const transaction = await sequelize.transaction();
+  try {
+    const product = await BusinessProduct.findOne({
+      where: { id, is_deleted: false },
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    if (!product) {
+      await transaction.rollback();
+      return null;
+    }
+
+    const updates = computeAdjustedPricingState(product, rawPricing);
+    await product.update({
+      ...updates,
+      updated_by: userId || null,
+      updatedAt: new Date(),
+    }, { transaction });
+
+    await transaction.commit();
+    invalidateSearchQueryCache().catch(() => {});
+    return await getProductById(id);
+  } catch (err) {
+    await transaction.rollback();
+    throw err;
+  }
+};
+
+/**
+ * Bulk action on products (publish, unpublish, archive, delete, update_category, adjust_stock, adjust_price)
  */
 export const bulkUpdateStatus = async (productIds = [], action, extraData = {}, userId, isGlobalAdmin = false) => {
   if (!productIds.length) return { updated: 0 };
@@ -1121,6 +1465,33 @@ export const bulkUpdateStatus = async (productIds = [], action, extraData = {}, 
     }
   }
 
+  if (action === 'adjust_price') {
+    const transaction = await sequelize.transaction();
+    try {
+      const targetProducts = await BusinessProduct.findAll({
+        where: { id: { [Op.in]: productIds }, is_deleted: false },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      let updatedCount = 0;
+      for (const prod of targetProducts) {
+        const priceUpdates = computeAdjustedPricingState(prod, extraData || {});
+        await prod.update({
+          ...priceUpdates,
+          updated_by: userId || null,
+          updatedAt: new Date(),
+        }, { transaction });
+        updatedCount += 1;
+      }
+      await transaction.commit();
+      invalidateSearchQueryCache().catch(() => {});
+      return { updated: updatedCount };
+    } catch (err) {
+      await transaction.rollback();
+      throw err;
+    }
+  }
+
   const updates = { updatedAt: new Date(), updated_by: userId || null };
 
   if (action === 'publish') {
@@ -1143,8 +1514,6 @@ export const bulkUpdateStatus = async (productIds = [], action, extraData = {}, 
     const qty = Math.max(0, parseInt(extraData.available_quantity, 10) || 0);
     updates.available_quantity = qty;
     updates.stock_status = qty <= 0 ? 'out_of_stock' : (qty <= 5 ? 'low_stock' : 'in_stock');
-  } else if (action === 'adjust_price' && extraData.selling_price !== undefined) {
-    updates.selling_price = parseFloat(extraData.selling_price) || 0;
   }
 
   const [affectedCount] = await BusinessProduct.update(updates, {
@@ -1511,9 +1880,22 @@ const attachActiveOfferToProductPlain = (plain, activeCampaigns = []) => {
   plain.discount_percent = getProductDiscountPercent(plain);
   plain.lowest_bulk_price = getLowestBulkTierPrice(plain);
   plain.dietary_type = extractDietaryType(plain);
-  plain.variant_count = Array.isArray(plain.variants)
-    ? plain.variants.filter((v) => String(v?.status || 'active').toLowerCase() !== 'inactive').length
-    : 0;
+  const activeVars = Array.isArray(plain.variants)
+    ? plain.variants.filter((v) => String(v?.status || 'active').toLowerCase() !== 'inactive')
+    : [];
+  plain.variant_count = activeVars.length;
+  if (activeVars.length > 0) {
+    const prices = activeVars
+      .map((v) => Number(v.offer_price ?? v.selling_price ?? v.sellingPrice ?? plain.effective_price))
+      .filter((p) => Number.isFinite(p) && p > 0);
+    if (prices.length > 0) {
+      const minV = Math.min(...prices);
+      const maxV = Math.max(...prices);
+      plain.min_variant_price = minV;
+      plain.max_variant_price = maxV;
+      plain.has_variable_variant_pricing = maxV > minV;
+    }
+  }
   return plain;
 };
 
@@ -1535,8 +1917,10 @@ const sanitizePublicProductMedia = (plain) => {
   const cleanPrimary = rawPrimary && !isEphemeralMediaUrl(rawPrimary)
     ? rawPrimary
     : (cleanImages[0] || null);
+  const rawVideo = plain.video_url != null ? String(plain.video_url).trim() : '';
   plain.primary_image = cleanPrimary;
   plain.images = cleanImages;
+  plain.video_url = rawVideo && !isEphemeralMediaUrl(rawVideo) ? rawVideo : null;
   return plain;
 };
 

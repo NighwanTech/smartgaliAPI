@@ -300,9 +300,9 @@ export const getOrCreateProviderProfile = async (userId) => {
       rating: 0.00,
       review_count: 0,
       completed_jobs_count: 0,
-      is_online: true,
+      is_online: false,
       is_verified: false,
-      verification_status: 'underReview',
+      verification_status: 'notSubmitted',
       languages: [],
       service_area: initialArea,
       availability: {
@@ -529,6 +529,22 @@ export const updateMyProfile = async (userId, updateData) => {
   }
   if (profileFields.gst_exempt === true) {
     profileFields.gstin = null;
+  }
+
+  if (profileFields.is_online !== undefined) {
+    const wantsOnline = profileFields.is_online === true || profileFields.is_online === 'true' || profileFields.is_online === 1;
+    if (wantsOnline && !profile.is_verified) {
+      const onlyPresenceToggle = Object.keys(profileFields).every((k) => k === 'is_online');
+      if (onlyPresenceToggle) {
+        const err = new Error('Complete Admin KYC verification before going online.');
+        err.statusCode = 403;
+        err.errorCode = 'KYC_VERIFICATION_REQUIRED';
+        throw err;
+      }
+      profileFields.is_online = false;
+    } else {
+      profileFields.is_online = wantsOnline;
+    }
   }
 
   validateTaxAndBankFields(profileFields);
@@ -862,15 +878,53 @@ export const verifyProfile = async (id, { is_verified, verification_status, rema
     }
 
     const check = await getRequiredDocuments(profile.user_id);
-    if (!check.summary.is_kyc_complete) {
-      const missing = check.summary.mandatory - check.summary.satisfied_mandatory;
+    const mandatoryItems = [
+      ...(check.common_documents || []),
+      ...(check.checklist || []),
+    ].filter((item) => item.is_mandatory);
+
+    const blockingItems = mandatoryItems.filter((item) => {
+      const hasDoc = Boolean(item.document_id || item.file_url);
+      const status = String(item.review_status || item.status || '').toLowerCase();
+      return !hasDoc || status === 'rejected' || status === 'expired' || item.is_expired === true;
+    });
+
+    if (blockingItems.length > 0) {
+      const missingCount = blockingItems.filter((i) => !(i.document_id || i.file_url)).length;
+      const rejectedCount = blockingItems.filter((i) => String(i.review_status || i.status || '').toLowerCase() === 'rejected').length;
       const error = new Error(
-        `Cannot approve provider: Mandatory KYC requirements not satisfied (${missing} missing/unverified, ${check.summary.pending} pending review, ${check.summary.rejected} rejected).`
+        `Cannot approve provider: Mandatory KYC documents missing or flagged (${missingCount} missing, ${rejectedCount} rejected).`
       );
       error.statusCode = 400;
       error.errorCode = 'MANDATORY_DOCUMENTS_MISSING';
       error.data = check.summary;
       throw error;
+    }
+
+    // Atomic Admin approval: verify all uploaded under_review/pending documents on dossier/card approval
+    const docsToVerifyIds = [
+      ...(check.common_documents || []),
+      ...(check.checklist || []),
+    ]
+      .filter((item) => item.document_id && ['under_review', 'pending', 'pending_review'].includes(String(item.review_status || item.status || '').toLowerCase()))
+      .map((item) => item.document_id);
+
+    const uniqueDocIds = Array.from(new Set(docsToVerifyIds));
+    if (uniqueDocIds.length > 0) {
+      await ProviderDocument.update(
+        {
+          status: 'verified',
+          rejection_reason: null,
+          admin_remark: null,
+          verified_by: adminUserId || null,
+          verified_at: new Date(),
+          updated_by: adminUserId || null,
+          updatedAt: new Date(),
+        },
+        {
+          where: { id: { [Op.in]: uniqueDocIds }, provider_id: profile.id, is_deleted: false },
+        }
+      );
     }
   }
 
@@ -878,6 +932,7 @@ export const verifyProfile = async (id, { is_verified, verification_status, rema
   await profile.update({
     is_verified,
     verification_status,
+    is_online: (Boolean(is_verified) && verification_status === 'verified') ? profile.is_online : false,
     rejection_reason: is_verified ? null : (remarks || profile.rejection_reason || null),
     reviewed_by: adminUserId || null,
     reviewed_at: new Date(),
@@ -1282,12 +1337,24 @@ export const getRequiredDocuments = async (userId, options = {}) => {
     );
   });
 
+  const commonMandatoryCount = commonDocuments.filter((c) => c.is_mandatory).length;
+  const commonSatisfiedMandatoryCount = commonDocuments.filter((c) => c.is_mandatory && c.is_satisfied).length;
+  const commonPendingCount = commonDocuments.filter((c) => c.review_status === 'under_review').length;
+  const commonRejectedCount = commonDocuments.filter((c) => c.review_status === 'rejected').length;
+
   if (!effectiveCategoryId || isNaN(effectiveCategoryId)) {
     return {
       is_configured: false,
       configuration_message: 'Provider has not registered a trade category yet.',
       category: null,
-      summary: { total: 0, mandatory: 0, satisfied_mandatory: 0, pending: 0, rejected: 0, is_kyc_complete: false },
+      summary: {
+        total: commonDocuments.length,
+        mandatory: commonMandatoryCount,
+        satisfied_mandatory: commonSatisfiedMandatoryCount,
+        pending: commonPendingCount,
+        rejected: commonRejectedCount,
+        is_kyc_complete: false,
+      },
       common_documents: commonDocuments,
       checklist: [],
     };
@@ -1302,7 +1369,14 @@ export const getRequiredDocuments = async (userId, options = {}) => {
       is_configured: false,
       configuration_message: 'Category assigned to provider not found.',
       category: null,
-      summary: { total: 0, mandatory: 0, satisfied_mandatory: 0, pending: 0, rejected: 0, is_kyc_complete: false },
+      summary: {
+        total: commonDocuments.length,
+        mandatory: commonMandatoryCount,
+        satisfied_mandatory: commonSatisfiedMandatoryCount,
+        pending: commonPendingCount,
+        rejected: commonRejectedCount,
+        is_kyc_complete: false,
+      },
       common_documents: commonDocuments,
       checklist: [],
     };
@@ -1372,13 +1446,19 @@ export const getRequiredDocuments = async (userId, options = {}) => {
     return item;
   });
 
+  const totalMandatory = commonMandatoryCount + mandatoryCount;
+  const totalSatisfiedMandatory = commonSatisfiedMandatoryCount + satisfiedMandatoryCount;
+  const totalPending = commonPendingCount + pendingCount;
+  const totalRejected = commonRejectedCount + rejectedCount;
   const isConfigured = Boolean(category.kyc_configured);
-  const isKycComplete = isConfigured && (mandatoryCount === 0 || satisfiedMandatoryCount === mandatoryCount);
+  const isKycComplete = isConfigured && (totalMandatory === 0 || totalSatisfiedMandatory === totalMandatory);
 
   return {
     is_configured: isConfigured,
     configuration_message: isConfigured
-      ? (mandatoryCount === 0 ? 'Category has zero additional mandatory requirements policy.' : 'Requirements active.')
+      ? (mandatoryCount === 0
+          ? 'Layer 1 Common KYC mandatory; Category has zero additional mandatory requirements.'
+          : '2-Layer KYC Requirements active.')
       : 'Category KYC requirements have not been configured by admin yet.',
     category: {
       id: category.serviceCategoryId,
@@ -1386,11 +1466,15 @@ export const getRequiredDocuments = async (userId, options = {}) => {
       kyc_configured: isConfigured,
     },
     summary: {
-      total: requirements.length,
-      mandatory: mandatoryCount,
-      satisfied_mandatory: satisfiedMandatoryCount,
-      pending: pendingCount,
-      rejected: rejectedCount,
+      total: commonDocuments.length + requirements.length,
+      mandatory: totalMandatory,
+      satisfied_mandatory: totalSatisfiedMandatory,
+      pending: totalPending,
+      rejected: totalRejected,
+      common_mandatory: commonMandatoryCount,
+      common_satisfied: commonSatisfiedMandatoryCount,
+      category_mandatory: mandatoryCount,
+      category_satisfied: satisfiedMandatoryCount,
       is_kyc_complete: isKycComplete,
     },
     common_documents: commonDocuments,

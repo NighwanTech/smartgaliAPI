@@ -82,3 +82,25 @@ export const patchLeadStatus = async (req, res) => {
     return errorResponse(res, err.statusCode || 500, err.message || 'Failed to update lead status');
   }
 };
+
+export const updateLead = async (req, res) => {
+  try {
+    const ownerUserId = isGlobalAdminUser(req.user) ? null : (req.user?.id || req.user?.userId || null);
+    const updated = await businessAnalyticsService.updateBusinessLead(req.params.id, req.body || {}, ownerUserId);
+    return successResponse(res, 200, 'Lead updated successfully', updated);
+  } catch (err) {
+    console.error('updateLead error:', err);
+    return errorResponse(res, err.statusCode || 500, err.message || 'Failed to update lead');
+  }
+};
+
+export const deleteLead = async (req, res) => {
+  try {
+    const ownerUserId = isGlobalAdminUser(req.user) ? null : (req.user?.id || req.user?.userId || null);
+    await businessAnalyticsService.deleteBusinessLead(req.params.id, ownerUserId);
+    return successResponse(res, 200, 'Lead deleted successfully', null);
+  } catch (err) {
+    console.error('deleteLead error:', err);
+    return errorResponse(res, err.statusCode || 500, err.message || 'Failed to delete lead');
+  }
+};

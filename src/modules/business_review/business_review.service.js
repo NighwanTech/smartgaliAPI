@@ -2,6 +2,7 @@ import { fn, col } from 'sequelize';
 import BusinessReview from './business_review.model.js';
 import BusinessProfile from '../business_profile/business_profile.model.js';
 import User from '../user/user.model.js';
+import { emitNotification } from '../notification/notification.service.js';
 
 const USER_PUBLIC_ATTRS = ['userId', 'userName', 'email'];
 
@@ -42,7 +43,38 @@ export const createReview = async (reviewData = {}) => {
     created_at: new Date(),
     updatedAt: new Date(),
   });
-  return getReviewById(created.id);
+  const fullReview = await getReviewById(created.id);
+
+  // Notify business owner of the new customer review (non-blocking)
+  try {
+    const biz = await BusinessProfile.findOne({
+      where: { id: businessId, is_deleted: false },
+      attributes: ['id', 'userId', 'businessName'],
+    });
+    if (biz?.userId) {
+      const reviewerName = fullReview?.userName || 'A customer';
+      const commentPart = created.comment ? `: "${created.comment.slice(0, 120)}"` : '';
+      await emitNotification({
+        recipientId: biz.userId,
+        actorId: userId,
+        type: 'business_review',
+        title: `New ${created.rating}★ Store Review`,
+        message: `${reviewerName} rated ${biz.businessName || 'your store'} ${created.rating}/5${commentPart}`,
+        data: {
+          profileRole: 'business',
+          targetRole: 'business',
+          businessId,
+          reviewId: created.id,
+          rating: created.rating,
+          target: 'business_review',
+        },
+        preferenceKey: 'customer_messages',
+        sendPush: true,
+      });
+    }
+  } catch (_) {}
+
+  return fullReview;
 };
 
 export const getAllReviews = async (filters = {}) => {

@@ -443,7 +443,32 @@ export const markAsUnread = async (userId, id) => {
   return serializeNotification(notification);
 };
 
-export const markAllAsRead = async (userId) => {
+export const markAllAsRead = async (
+  userId,
+  { scope = null, businessId = null, providerId = null } = {}
+) => {
+  if (scope) {
+    const scopeOpts = {
+      scope,
+      businessId: businessId != null && businessId !== '' ? Number(businessId) : null,
+      providerId: providerId != null && providerId !== '' ? Number(providerId) : null,
+    };
+    const unreadRows = await Notification.findAll({
+      where: { user_id: userId, is_deleted: false, is_read: false },
+      attributes: ['id', 'type', 'title', 'message', 'data', 'is_read', 'created_at'],
+      limit: 500,
+    });
+    const matchingIds = unreadRows
+      .map(serializeNotification)
+      .filter((item) => matchesNotificationScope(item, scopeOpts))
+      .map((item) => item.id);
+    if (matchingIds.length === 0) return 0;
+    const [affected] = await Notification.update(
+      { is_read: true, updated_by: userId, updatedAt: new Date() },
+      { where: { id: matchingIds, user_id: userId, is_deleted: false } }
+    );
+    return affected;
+  }
   const [affected] = await Notification.update(
     { is_read: true, updated_by: userId, updatedAt: new Date() },
     { where: { user_id: userId, is_deleted: false, is_read: false } }
@@ -509,13 +534,14 @@ export const emitNotification = async (firstArg, secondArg) => {
     data = null,
     preferenceKey = null,
     sendPush = true,
+    allowSelf = false,
   } = opts;
   const targetUserId = recipientId || userId;
   const notifMessage = message || body || title || '';
   try {
     if (!targetUserId) return null;
-    // Self-suppress: actor and recipient are the same person
-    if (actorId != null && String(targetUserId) === String(actorId)) return null;
+    // Self-suppress unless explicitly allowed (e.g. storefront inquiry tested by shop owner)
+    if (!allowSelf && actorId != null && String(targetUserId) === String(actorId)) return null;
 
     // Resolve actor display name if not provided in title/message
     let actorName = null;
@@ -597,10 +623,29 @@ export const getNotificationById = async (id) => {
   });
 };
 
-export const updateNotification = async (id, updateData) => {
-  const notification = await Notification.findOne({ where: { id, is_deleted: false } });
+export const updateNotification = async (
+  id,
+  updateData,
+  { userId = null, ownerOnly = false } = {}
+) => {
+  const where = { id, is_deleted: false };
+  if (ownerOnly && userId != null) {
+    where.user_id = userId;
+  }
+  const notification = await Notification.findOne({ where });
   if (!notification) return null;
-  return await notification.update({ ...updateData, updatedAt: new Date() });
+
+  const allowed = {};
+  if (updateData.title !== undefined) allowed.title = String(updateData.title).trim();
+  if (updateData.message !== undefined) allowed.message = String(updateData.message).trim();
+  if (updateData.type !== undefined) allowed.type = String(updateData.type).trim();
+  if (updateData.is_read !== undefined) allowed.is_read = Boolean(updateData.is_read);
+  if (updateData.data !== undefined) allowed.data = updateData.data;
+  if (userId != null) allowed.updated_by = userId;
+  allowed.updatedAt = new Date();
+
+  await notification.update(allowed);
+  return serializeNotification(notification);
 };
 
 /**

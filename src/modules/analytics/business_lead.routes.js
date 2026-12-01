@@ -12,5 +12,8 @@ router.post('/', optionalAuthenticate, controller.submitLead);
 router.get('/business/:businessId', authenticate, requireBusinessOwnership, controller.getLeadsByBusiness);
 router.patch('/:id/status', authenticate, controller.patchLeadStatus);
 router.put('/:id/status', authenticate, controller.patchLeadStatus);
+router.patch('/:id', authenticate, controller.updateLead);
+router.put('/:id', authenticate, controller.updateLead);
+router.delete('/:id', authenticate, controller.deleteLead);
 
 export default router;

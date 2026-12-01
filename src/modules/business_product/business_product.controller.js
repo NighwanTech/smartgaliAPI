@@ -153,6 +153,24 @@ export const adjustStock = async (req, res) => {
 };
 
 /**
+ * Enterprise Pricing & Rate Management Update (atomic transaction)
+ */
+export const updateProductPricing = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const userId = req.user?.id;
+    const updated = await productService.updateProductPricing(id, req.body || {}, userId);
+    if (!updated) {
+      return errorResponse(res, 404, 'Product not found.');
+    }
+    return successResponse(res, 200, 'Product pricing and rate slabs updated successfully.', updated);
+  } catch (err) {
+    console.error('Error updating product pricing:', err);
+    return errorResponse(res, err.statusCode || 400, err.message || 'Error updating product pricing.');
+  }
+};
+
+/**
  * Bulk action with cross-tenant ownership enforcement
  */
 export const bulkUpdateStatus = async (req, res) => {

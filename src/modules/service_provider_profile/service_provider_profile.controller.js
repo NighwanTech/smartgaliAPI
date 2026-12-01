@@ -151,8 +151,13 @@ export const verifyProviderDocument = async (req, res, next) => {
 
 export const getAllProfiles = async (req, res, next) => {
   try {
-    const result = await serviceProviderProfileService.getAllProfiles(req.query);
     const isAdmin = isGlobalAdminUser(req.user);
+    const filters = { ...req.query };
+    if (!isAdmin) {
+      filters.is_verified = true;
+      filters.verification_status = 'verified';
+    }
+    const result = await serviceProviderProfileService.getAllProfiles(filters);
     if (!isAdmin) {
       result.rows = result.rows.map(toPublicProviderProfile);
     }

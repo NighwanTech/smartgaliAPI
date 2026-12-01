@@ -1,11 +1,29 @@
 import { successResponse, errorResponse } from '../../utils/response.js';
+import { isGlobalAdminUser } from '../../middleware/auth.middleware.js';
 import * as notificationService from './notification.service.js';
 
 // ── CREATE ────────────────────────────────────────────────────────────────────
 
 export const createNotification = async (req, res, next) => {
   try {
-    const notification = await notificationService.createNotification(req.body);
+    const body = req.body || {};
+    const title = String(body.title || '').trim();
+    const message = String(body.message || '').trim();
+    if (!title || !message) {
+      return errorResponse(res, 400, 'Title and message are required');
+    }
+    const isAdmin = isGlobalAdminUser(req.user);
+    const targetUserId = isAdmin && body.user_id ? Number(body.user_id) : req.user.id;
+    const notification = await notificationService.createNotification({
+      ...body,
+      user_id: targetUserId,
+      title,
+      message,
+      type: String(body.type || 'alert').trim() || 'alert',
+      is_read: Boolean(body.is_read),
+      created_by: req.user.id,
+      created_at: new Date(),
+    });
     return successResponse(res, 201, 'Notification created successfully', notification);
   } catch (error) {
     next(error);
@@ -78,7 +96,12 @@ export const markNotificationUnread = async (req, res, next) => {
 
 export const markAllNotificationsRead = async (req, res, next) => {
   try {
-    const updated = await notificationService.markAllAsRead(req.user.id);
+    const { scope, businessId, providerId } = req.query;
+    const updated = await notificationService.markAllAsRead(req.user.id, {
+      scope: scope || null,
+      businessId: businessId || null,
+      providerId: providerId || null,
+    });
     return successResponse(res, 200, 'All notifications marked as read', { updated });
   } catch (error) {
     next(error);
@@ -110,9 +133,12 @@ export const getNotificationById = async (req, res, next) => {
 
 export const updateNotification = async (req, res, next) => {
   try {
-    const notification = await notificationService.updateNotification(req.params.id, req.body);
+    const notification = await notificationService.updateNotification(req.params.id, req.body || {}, {
+      userId: req.user.id,
+      ownerOnly: !isGlobalAdminUser(req.user),
+    });
     if (!notification) {
-      return errorResponse(res, 404, 'Notification not found');
+      return errorResponse(res, 404, 'Notification not found or not authorized');
     }
     return successResponse(res, 200, 'Notification updated successfully', notification);
   } catch (error) {

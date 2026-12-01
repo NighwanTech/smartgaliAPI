@@ -419,34 +419,42 @@ export const completeProfileSetup = async (req, res, next) => {
 
     // Step 2: Conditional Role Execution
     if (normalizedRole === 'shopkeeper') {
+      const existingBusiness = await BusinessProfile.findOne({
+        where: { userId, is_deleted: false },
+        order: [['id', 'DESC']],
+        transaction: t,
+      });
+
+      const alreadySubmitted = Boolean(
+        existingBusiness &&
+          (existingBusiness.is_verified ||
+            existingBusiness.submitted_at ||
+            ['under_review', 'approved', 'rejected'].includes(
+              String(existingBusiness.verification_status || '').toLowerCase()
+            ))
+      );
+
       const businessData = {
         userId,
         businessName,
         operatingHours,
-        bannerUrl
+        bannerUrl,
+        ...(alreadySubmitted
+          ? {}
+          : {
+              verification_status: 'draft',
+              is_verified: false,
+              terms_accepted: false,
+              submitted_at: null,
+            }),
       };
 
-      const existingBusiness = await BusinessProfile.findOne({ where: { userId }, transaction: t });
       if (existingBusiness) {
         await existingBusiness.update(businessData, { transaction: t });
       } else {
         await BusinessProfile.create(businessData, { transaction: t });
       }
     } else if (normalizedRole === 'provider') {
-      const providerData = {
-        userId,
-        serviceCategory,
-        hourlyRate,
-        availabilityDays
-      };
-
-      const existingBusiness = await BusinessProfile.findOne({ where: { userId }, transaction: t });
-      if (existingBusiness) {
-        await existingBusiness.update(providerData, { transaction: t });
-      } else {
-        await BusinessProfile.create(providerData, { transaction: t });
-      }
-
       // Ensure ServiceProviderProfile is created/updated for marketplace & worker assignments
       let categoryId = null;
       if (serviceCategory && typeof serviceCategory === 'string' && serviceCategory.trim()) {
@@ -469,6 +477,15 @@ export const completeProfileSetup = async (req, res, next) => {
       }
 
       const existingSp = await ServiceProviderProfile.findOne({ where: { user_id: userId }, transaction: t });
+      const spAlreadySubmitted = Boolean(
+        existingSp &&
+          (existingSp.is_verified ||
+            existingSp.submitted_at ||
+            existingSp.terms_accepted ||
+            ['verified', 'approved', 'rejected'].includes(
+              String(existingSp.verification_status || '').toLowerCase()
+            ))
+      );
       const spData = {
         user_id: userId,
         service_category_id: categoryId,
@@ -476,10 +493,16 @@ export const completeProfileSetup = async (req, res, next) => {
         description: serviceCategory || 'Service Provider',
         experience: req.body.experience || '1+ years',
         hourly_rate: hourlyRate || 0,
-        is_verified: false,
-        verification_status: 'underReview',
         is_active: true,
         is_deleted: false,
+        ...(spAlreadySubmitted
+          ? {}
+          : {
+              is_verified: false,
+              verification_status: 'not_submitted',
+              terms_accepted: false,
+              submitted_at: null,
+            }),
       };
       if (existingSp) {
         await existingSp.update(spData, { transaction: t });

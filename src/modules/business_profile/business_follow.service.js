@@ -87,8 +87,11 @@ const emitFollowOwnerNotification = async (profile, followerUserId) => {
       user_id: ownerId,
       title,
       message,
-      type: 'info',
+      type: 'business_follow',
       data: {
+        profileRole: 'business',
+        targetRole: 'business',
+        businessId: Number(profile.id),
         business_id: Number(profile.id),
         follower_user_id: Number(followerUserId),
         action: 'business_follow',

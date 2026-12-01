@@ -281,6 +281,7 @@ router.get('/:id', notificationController.getNotificationById);
  *         description: Notification not found
  */
 router.put('/:id', notificationController.updateNotification);
+router.patch('/:id', notificationController.updateNotification);
 
 /**
  * @swagger

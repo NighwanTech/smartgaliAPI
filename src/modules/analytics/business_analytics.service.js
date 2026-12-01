@@ -10,6 +10,7 @@ import BusinessSearchLog from '../business_category/business_search_log.model.js
 import BusinessAnalyticsEvent from './business_analytics_event.model.js';
 import BusinessDailyMetric from './business_daily_metric.model.js';
 import BusinessLead, { LEAD_STATUSES } from './business_lead.model.js';
+import { emitNotification } from '../notification/notification.service.js';
 import {
   EVENT_CONFIG_MAP,
   aggregateStoreAnalyticsReport,
@@ -519,7 +520,7 @@ export const createBusinessLead = async (payload, viewerUserId = null) => {
 
   const business = await BusinessProfile.findOne({
     where: { id: businessId, is_deleted: false },
-    attributes: ['id'],
+    attributes: ['id', 'userId', 'businessName'],
   });
   if (!business) {
     const err = new Error('Business not found');
@@ -561,6 +562,36 @@ export const createBusinessLead = async (payload, viewerUserId = null) => {
     ],
     viewerUserId,
   }).catch(() => {});
+
+  // Emit real-time & persistent Business Owner notification
+  if (business.userId) {
+    const msgPreview = created.message
+      ? ` — "${created.message.length > 120 ? `${created.message.slice(0, 117)}...` : created.message}"`
+      : '';
+    const phonePart = created.customer_phone ? ` (${created.customer_phone})` : '';
+    await emitNotification({
+      recipientId: business.userId,
+      actorId: viewerUserId,
+      allowSelf: true,
+      type: 'business_lead',
+      title: `New Customer Enquiry: ${created.customer_name}`,
+      message: `${created.inquiry_type}${msgPreview}${phonePart}`,
+      data: {
+        profileRole: 'business',
+        targetRole: 'business',
+        businessId,
+        businessName: business.businessName || null,
+        leadId: created.id,
+        customerName: created.customer_name,
+        customerPhone: created.customer_phone || null,
+        inquiryType: created.inquiry_type,
+        leadMessage: created.message || null,
+        target: 'business_lead',
+      },
+      preferenceKey: 'customer_messages',
+      sendPush: true,
+    }).catch(() => {});
+  }
 
   return created;
 };
@@ -610,4 +641,78 @@ export const updateBusinessLeadStatus = async (leadId, newStatus, ownerUserId = 
 
   await cacheDelPattern(`analytics:biz:${lead.business_id}:*`).catch(() => {});
   return lead;
+};
+
+export const updateBusinessLead = async (leadId, payload = {}, ownerUserId = null) => {
+  await ensureBusinessAnalyticsTables();
+  const lead = await BusinessLead.findOne({
+    where: { id: Number(leadId), is_deleted: false },
+  });
+  if (!lead) {
+    const err = new Error('Lead not found');
+    err.statusCode = 404;
+    throw err;
+  }
+  if (ownerUserId) {
+    const biz = await BusinessProfile.findOne({
+      where: { id: lead.business_id, userId: ownerUserId, is_deleted: false },
+      attributes: ['id'],
+    });
+    if (!biz) {
+      const err = new Error('Access denied for this lead');
+      err.statusCode = 403;
+      throw err;
+    }
+  }
+  if (payload.status !== undefined) {
+    const normalized = String(payload.status).trim().toUpperCase();
+    if (!LEAD_STATUSES.includes(normalized)) {
+      const err = new Error(`Invalid status. Must be one of: ${LEAD_STATUSES.join(', ')}`);
+      err.statusCode = 400;
+      throw err;
+    }
+    lead.status = normalized;
+  }
+  if (payload.remark !== undefined) {
+    lead.remark = payload.remark ? String(payload.remark).trim().slice(0, 500) : null;
+  }
+  if (payload.inquiryType !== undefined || payload.inquiry_type !== undefined) {
+    lead.inquiry_type = String(payload.inquiryType ?? payload.inquiry_type).trim().slice(0, 80);
+  }
+  lead.updated_by = ownerUserId ? Number(ownerUserId) : null;
+  lead.updatedAt = new Date();
+  await lead.save();
+  await cacheDelPattern(`analytics:biz:${lead.business_id}:*`).catch(() => {});
+  return lead;
+};
+
+export const deleteBusinessLead = async (leadId, ownerUserId = null) => {
+  await ensureBusinessAnalyticsTables();
+  const lead = await BusinessLead.findOne({
+    where: { id: Number(leadId), is_deleted: false },
+  });
+  if (!lead) {
+    const err = new Error('Lead not found');
+    err.statusCode = 404;
+    throw err;
+  }
+  if (ownerUserId) {
+    const biz = await BusinessProfile.findOne({
+      where: { id: lead.business_id, userId: ownerUserId, is_deleted: false },
+      attributes: ['id'],
+    });
+    if (!biz) {
+      const err = new Error('Access denied for this lead');
+      err.statusCode = 403;
+      throw err;
+    }
+  }
+  await lead.update({
+    is_deleted: true,
+    is_active: false,
+    updated_by: ownerUserId ? Number(ownerUserId) : null,
+    updatedAt: new Date(),
+  });
+  await cacheDelPattern(`analytics:biz:${lead.business_id}:*`).catch(() => {});
+  return true;
 };
