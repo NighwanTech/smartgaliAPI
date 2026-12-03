@@ -173,9 +173,10 @@ export const createReview = async ({ booking_id, rating, comment, photos = [] },
   });
 };
 
-export const getAllReviews = async ({ listing_id, provider_id, booking_id, user_id, page = 1, limit = 50 } = {}) => {
+export const getAllReviews = async ({ listing_id, service_id, provider_id, booking_id, user_id, page = 1, limit = 50 } = {}) => {
   const where = { is_deleted: false };
-  if (listing_id) where.listing_id = Number(listing_id);
+  const effectiveListingId = listing_id || service_id;
+  if (effectiveListingId) where.listing_id = Number(effectiveListingId);
   if (booking_id) where.booking_id = Number(booking_id);
   if (user_id) where.user_id = Number(user_id);
 

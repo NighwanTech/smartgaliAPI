@@ -170,8 +170,8 @@ export const calculatePrice = async (req, res, next) => {
       durationHours: duration_hours,
       materialCharge: material_charge,
       discountAmount: discount_amount,
-      taxRate: tax_rate !== undefined ? Number(tax_rate) : 0.03,
-      platformFee: platform_fee !== undefined ? Number(platform_fee) : 29.00,
+      taxRate: tax_rate !== undefined && tax_rate !== null ? Number(tax_rate) : undefined,
+      platformFee: platform_fee !== undefined && platform_fee !== null ? Number(platform_fee) : undefined,
     });
     return successResponse(res, 200, 'Authoritative service price calculated successfully', calculation);
   } catch (error) {

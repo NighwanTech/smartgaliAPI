@@ -114,13 +114,21 @@ export const updateAvailabilitySchema = Joi.object({
   slotDurationMinutes: Joi.number().integer().min(15).max(480).default(90),
   bufferDurationMinutes: Joi.number().integer().min(0).max(120).default(30),
   maxConcurrentBookings: Joi.number().integer().min(1).max(10).default(1),
+  maxBookingsPerDay: Joi.number().integer().min(1).max(50).optional(),
+  minLeadTimeMinutes: Joi.number().integer().min(0).max(2880).optional(),
+  acceptSameDayEmergency: Joi.boolean().optional(),
+  lunchBreak: Joi.object({
+    enabled: Joi.boolean().default(false),
+    startTime: Joi.string().trim().max(20).allow(null, '').optional(),
+    endTime: Joi.string().trim().max(20).allow(null, '').optional(),
+  }).optional(),
   exceptions: Joi.array().items(Joi.object({
     id: Joi.string().optional(),
     date: Joi.date().iso().required(),
     reason: Joi.string().trim().max(255).allow(null, '').optional(),
     isFullDay: Joi.boolean().default(true),
   })).default([]),
-});
+}).unknown(true);
 
 export const verifyProviderSchema = Joi.object({
   is_verified: Joi.boolean().required(),

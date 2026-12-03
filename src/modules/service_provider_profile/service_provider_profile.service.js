@@ -932,7 +932,9 @@ export const verifyProfile = async (id, { is_verified, verification_status, rema
   await profile.update({
     is_verified,
     verification_status,
-    is_online: (Boolean(is_verified) && verification_status === 'verified') ? profile.is_online : false,
+    is_online: (Boolean(is_verified) && verification_status === 'verified')
+      ? !(profile.vacation_mode === true || profile.vacation_mode === 1)
+      : false,
     rejection_reason: is_verified ? null : (remarks || profile.rejection_reason || null),
     reviewed_by: adminUserId || null,
     reviewed_at: new Date(),

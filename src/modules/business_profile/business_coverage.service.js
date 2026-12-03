@@ -929,6 +929,15 @@ export const resolveCoordinatesContext = async (rawLat, rawLng) => {
     stateName = state?.name || null;
   }
 
+  let districtName = null;
+  const resolvedDistrictId = pincodeRecord?.district_id || matchedCity?.district_id || null;
+  if (resolvedDistrictId) {
+    const district = await District.findByPk(resolvedDistrictId, {
+      attributes: ['id', 'district_name_english'],
+    });
+    districtName = district?.district_name_english || null;
+  }
+
   const nearbySocieties = [];
   for (const soc of societies) {
     const sLat = toNullableFloat(soc.latitude);
@@ -959,7 +968,8 @@ export const resolveCoordinatesContext = async (rawLat, rawLng) => {
     longitude,
     state_id: resolvedStateId,
     state_name: stateName,
-    district_id: pincodeRecord?.district_id || matchedCity?.district_id || null,
+    district_id: resolvedDistrictId,
+    district_name: districtName,
     city_id: matchedCity?.id ? Number(matchedCity.id) : null,
     city_name: cityName,
     locality_id: localityWithinRange?.id ? Number(localityWithinRange.id) : null,

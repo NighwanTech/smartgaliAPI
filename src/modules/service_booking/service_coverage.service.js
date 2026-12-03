@@ -9,6 +9,7 @@ import { City, Locality, Pincode } from '../location_master/location_master.mode
 import SocietyProfile from '../society_profile/society_profile.model.js';
 import SocietyServiceAccess, { SOCIETY_SERVICE_ACCESS_STATUS } from '../society_service_access/society_service_access.model.js';
 import sequelize from '../../config/db.js';
+import { resolveLocationNames } from '../business_profile/business_coverage.service.js';
 
 /**
  * Calculates Great-Circle Distance between two geographic points using the Haversine Formula.
@@ -145,8 +146,10 @@ export const validateCustomerCoverageEligibility = async ({
     latitude: custLat,
     longitude: custLon,
     locality: custLocality,
+    locality_name: custLocalityAlias,
     pincode: custPincode,
     city: custCity,
+    city_name: custCityAlias,
     society_id: custSocietyId,
     service_address: custAddress,
     locality_id: custLocalityId,
@@ -155,6 +158,33 @@ export const validateCustomerCoverageEligibility = async ({
     district_id: custDistrictId,
     state_id: custStateId,
   } = customerLocation;
+
+  custLocality = custLocality || custLocalityAlias || null;
+  custCity = custCity || custCityAlias || null;
+
+  // 0. Business-parity Location Master hydration (fill missing Master IDs/names from text or IDs)
+  if (custLocality || custPincode || custCity || custLocalityId || custPincodeId || custCityId) {
+    const hydrated = await resolveLocationNames({
+      state_id: custStateId,
+      district_id: custDistrictId,
+      city_id: custCityId,
+      locality_id: custLocalityId,
+      pincode_id: custPincodeId,
+      city: custCity,
+      locality: custLocality,
+      pincode: custPincode,
+    }).catch(() => null);
+    if (hydrated) {
+      custStateId = custStateId || hydrated.state_id || null;
+      custDistrictId = custDistrictId || hydrated.district_id || null;
+      custCityId = custCityId || hydrated.city_id || null;
+      custLocalityId = custLocalityId || hydrated.locality_id || null;
+      custPincodeId = custPincodeId || hydrated.pincode_id || null;
+      custCity = custCity || hydrated.city_name || null;
+      custLocality = custLocality || hydrated.locality_name || null;
+      custPincode = custPincode || hydrated.pincode || null;
+    }
+  }
 
   // 1. If society_id is provided, resolve society profile coordinates if customer coords missing
   if (custSocietyId) {
@@ -305,14 +335,17 @@ export const validateCustomerCoverageEligibility = async ({
           ];
 
           const pinMatch = Boolean(
+            (custPincodeId && area.pincode_id && Number(custPincodeId) === Number(area.pincode_id)) ||
             (targetPin && (areaText.includes(targetPin) || areaPincodes.includes(targetPin) || targetAddr.includes(targetPin))) ||
             (targetAddr && areaPincodes.some(p => p && targetAddr.includes(p)))
           );
           const localityMatch = Boolean(
+            (custLocalityId && area.locality_id && Number(custLocalityId) === Number(area.locality_id)) ||
             (targetLoc && (areaText.includes(targetLoc) || areaLocalities.some(l => l.includes(targetLoc) || targetLoc.includes(l)))) ||
             (targetAddr && areaLocalities.some(l => l && targetAddr.includes(l)))
           );
           const cityMatch = Boolean(
+            (custCityId && area.city_id && Number(custCityId) === Number(area.city_id)) ||
             (targetCity && (areaText.includes(targetCity) || (areaCity && areaCity === targetCity))) ||
             (targetAddr && areaCity && targetAddr.includes(areaCity))
           );

@@ -2,6 +2,7 @@ import Joi from 'joi';
 
 export const createBookingSchema = Joi.object({
   listing_id: Joi.number().integer().positive().required(),
+  address_id: Joi.number().integer().positive().allow(null).optional(),
   scheduled_at: Joi.date().iso().required(),
   time_slot: Joi.string().trim().max(100).required(),
   service_address: Joi.string().trim().min(5).max(1000).required(),
@@ -11,9 +12,13 @@ export const createBookingSchema = Joi.object({
   locality: Joi.string().trim().max(100).allow(null, '').optional(),
   pincode: Joi.string().trim().pattern(/^\d{6}$/).allow(null, '').optional(),
   city: Joi.string().trim().max(100).allow(null, '').optional(),
+  district: Joi.string().trim().max(100).allow(null, '').optional(),
+  state: Joi.string().trim().max(100).allow(null, '').optional(),
   locality_id: Joi.number().integer().positive().allow(null).optional(),
   pincode_id: Joi.number().integer().positive().allow(null).optional(),
   city_id: Joi.number().integer().positive().allow(null).optional(),
+  district_id: Joi.number().integer().positive().allow(null).optional(),
+  state_id: Joi.number().integer().positive().allow(null).optional(),
   notes: Joi.string().trim().max(2000).allow(null, '').optional(),
   package_id: Joi.number().integer().positive().allow(null).optional(),
   addon_ids: Joi.array().items(Joi.number().integer().positive()).default([]),

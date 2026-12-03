@@ -607,7 +607,10 @@ const evaluateCartOrder = async (
     });
 
     if (itemIssues.length > 0) {
-      blockingIssues.push(...itemIssues);
+      const filteredForBanner = !shopEval.matched
+        ? itemIssues.filter((msg) => msg !== 'Outside shop service area for selected location')
+        : itemIssues;
+      blockingIssues.push(...filteredForBanner);
     }
 
     const orderItemIdx =
@@ -828,7 +831,10 @@ const evaluateCartOrder = async (
     delivery_type: deliveryType,
     payment_mode: pm.display,
     payment_mode_code: pm.db,
-    is_deliverable: shopEval.matched && quotedItems.every((it) => it.is_deliverable !== false),
+    is_deliverable:
+      deliveryType === 'store_pickup'
+        ? true
+        : shopEval.matched && quotedItems.every((it) => it.is_deliverable !== false),
     delivery_coverage_message:
       deliveryType === 'store_pickup'
         ? 'Store Pickup available'
