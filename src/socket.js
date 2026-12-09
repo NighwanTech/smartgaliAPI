@@ -36,8 +36,37 @@ import UserProfile from './modules/userProfile/userProfile.model.js';
 import BusinessProfile from './modules/business_profile/business_profile.model.js';
 
 const PRESENCE_HEARTBEAT_MS = 60_000;
+const PRESENCE_CHECK_TIMEOUT_MS = 1500;
+const TYPING_PARTICIPANTS_TTL_MS = 30_000;
 const userSocketsMap = new Map();
 let _io = null;
+
+const resolveUserOnlineStatus = async (io, targetUid) => {
+  const numId = Number(targetUid);
+  if (!Number.isFinite(numId) || numId <= 0) return false;
+
+  const strId = String(numId);
+  const numSockets = userSocketsMap.get(numId)?.size || 0;
+  const strSockets = userSocketsMap.get(strId)?.size || 0;
+  if (numSockets + strSockets > 0) return true;
+
+  if (presenceDeps.isRedisAvailable()) {
+    try {
+      const live = await presenceDeps.cacheGet(presenceRedisKey(numId));
+      if (live) return true;
+    } catch (_) {}
+  }
+
+  try {
+    const count = await Promise.race([
+      presenceDeps.countUserSockets(io, strId),
+      new Promise((resolve) => setTimeout(() => resolve(0), PRESENCE_CHECK_TIMEOUT_MS)),
+    ]);
+    return count > 0;
+  } catch (_) {
+    return false;
+  }
+};
 
 export const getIO = () => _io;
 
@@ -96,10 +125,14 @@ export const initSocket = (httpServer) => {
     socketConnectionsTotal.inc();
     socketConnectionsActive.inc();
 
+    const wasOfflineLocally = !userSocketsMap.has(uid) || userSocketsMap.get(uid).size === 0;
     if (!userSocketsMap.has(uid)) userSocketsMap.set(uid, new Set());
     userSocketsMap.get(uid).add(socket.id);
     socket.join(`user:${uid}`);
     socket.join(`user_${uid}`);
+    socket._verifiedChats = new Set();
+    socket._activeTypingChats = new Set();
+    socket._chatParticipantsCache = new Map();
 
     // Enterprise: Auto-join Business Owner rooms
     (async () => {
@@ -121,6 +154,10 @@ export const initSocket = (httpServer) => {
       .then((becameOnline) => {
         if (becameOnline) {
           presenceUpdatesTotal.inc({ type: 'online' });
+        }
+        // Always broadcast online when transitioning in Redis OR when first socket connects locally
+        // (protects against stale 90s Redis TTL suppressing online dots on quick reconnects).
+        if (becameOnline || wasOfflineLocally) {
           io.emit('presence:online', { userId: uid, isOnline: true });
         }
       })
@@ -167,8 +204,16 @@ export const initSocket = (httpServer) => {
     }, PRESENCE_HEARTBEAT_MS);
     if (typeof heartbeat.unref === 'function') heartbeat.unref();
 
-    socket.on('user:online', (_payload = {}, acknowledge) => {
-      touchUserPresence(uid).catch(() => {});
+    socket.on('user:online', async (_payload = {}, acknowledge) => {
+      try {
+        const becameOnline = await markUserOnline(uid);
+        if (becameOnline) {
+          presenceUpdatesTotal.inc({ type: 'online' });
+        }
+        io.emit('presence:online', { userId: uid, isOnline: true });
+      } catch (_) {
+        touchUserPresence(uid).catch(() => {});
+      }
       if (typeof acknowledge === 'function') {
         acknowledge({ ok: true, userId: uid });
       }
@@ -183,14 +228,7 @@ export const initSocket = (httpServer) => {
       if (!targetUid) return typeof acknowledge === 'function' && acknowledge({ isOnline: false });
       try {
         const numId = Number(targetUid);
-        const strId = String(targetUid);
-        const numSockets = userSocketsMap.get(numId)?.size || 0;
-        const strSockets = userSocketsMap.get(strId)?.size || 0;
-        let isOnline = (numSockets + strSockets) > 0;
-        if (!isOnline && presenceDeps.isRedisAvailable()) {
-          const live = await presenceDeps.cacheGet(presenceRedisKey(numId));
-          isOnline = Boolean(live);
-        }
+        const isOnline = await resolveUserOnlineStatus(io, numId);
         if (typeof acknowledge === 'function') {
           acknowledge({ ok: true, userId: numId, isOnline });
         }
@@ -201,13 +239,82 @@ export const initSocket = (httpServer) => {
       }
     });
 
-    socket.on('chat:typing', ({ chatId, isTyping } = {}) => {
-      if (!chatId || !socket.rooms.has(`chat:${chatId}`)) return;
-      socket.to(`chat:${chatId}`).emit('chat:typing', { 
-        chatId, 
-        userId: socket.userId, 
-        isTyping 
+    socket.on('presence:check-batch', async ({ userIds } = {}, acknowledge) => {
+      if (typeof acknowledge !== 'function') return;
+      try {
+        const ids = [
+          ...new Set(
+            (Array.isArray(userIds) ? userIds : [])
+              .map((id) => Number(id))
+              .filter((n) => Number.isFinite(n) && n > 0),
+          ),
+        ].slice(0, 100);
+        const entries = await Promise.all(
+          ids.map(async (targetId) => [String(targetId), await resolveUserOnlineStatus(io, targetId)]),
+        );
+        acknowledge({ ok: true, statuses: Object.fromEntries(entries) });
+      } catch (err) {
+        acknowledge({ ok: false, statuses: {} });
+      }
+    });
+
+    const getOtherParticipantIdsForTyping = async (cid) => {
+      const cached = socket._chatParticipantsCache.get(cid);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.userIds;
+      }
+      const rows = await ChatParticipant.findAll({
+        where: { chat_id: cid, is_deleted: false },
+        attributes: ['user_id'],
       });
+      const memberIds = rows.map((r) => Number(r.user_id)).filter((n) => Number.isFinite(n) && n > 0);
+      const isMember = memberIds.includes(uid);
+      if (!isMember) return null;
+      const others = memberIds.filter((id) => id !== uid);
+      socket._chatParticipantsCache.set(cid, {
+        userIds: others,
+        expiresAt: Date.now() + TYPING_PARTICIPANTS_TTL_MS,
+      });
+      return others;
+    };
+
+    const emitTypingState = (cid, otherIds, typingFlag) => {
+      const targetRooms = [`chat:${cid}`];
+      if (Array.isArray(otherIds)) {
+        for (const otherId of otherIds) {
+          targetRooms.push(`user:${otherId}`, `user_${otherId}`);
+        }
+      }
+      socket.to(targetRooms).emit('chat:typing', {
+        chatId: cid,
+        userId: uid,
+        isTyping: Boolean(typingFlag),
+      });
+    };
+
+    socket.on('chat:typing', async ({ chatId, isTyping } = {}) => {
+      const cid = Number(chatId);
+      if (!cid) return;
+      try {
+        let otherIds = await getOtherParticipantIdsForTyping(cid);
+        if (otherIds === null) return;
+
+        if (!socket.rooms.has(`chat:${cid}`)) {
+          await socket.join(`chat:${cid}`);
+          socket._verifiedChats.add(cid);
+        }
+
+        const typingFlag = Boolean(isTyping);
+        if (typingFlag) {
+          socket._activeTypingChats.add(cid);
+        } else {
+          socket._activeTypingChats.delete(cid);
+        }
+
+        emitTypingState(cid, otherIds, typingFlag);
+      } catch (err) {
+        logger.warn('SOCKET', 'typing_emit_failed', { chatId: cid, userId: uid, error: err.message });
+      }
     });
 
     // ── user:join:post (Phase 13: Real-Time Post Comments & Replies) ───────────
@@ -307,8 +414,10 @@ export const initSocket = (httpServer) => {
             }
           }
         }
-        await socket.join(`chat:${chatId}`);
-        if (typeof acknowledge === 'function') acknowledge({ ok: true, chatId });
+        const cid = Number(chatId);
+        await socket.join(`chat:${cid}`);
+        socket._verifiedChats.add(cid);
+        if (typeof acknowledge === 'function') acknowledge({ ok: true, chatId: cid });
       } catch (error) {
         logger.error('SOCKET', 'join_chat_failed', { chatId, userId: uid, error: error.message });
         if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'Unable to join chat' });
@@ -316,8 +425,14 @@ export const initSocket = (httpServer) => {
     });
 
     socket.on('user:leave:chat', ({ chatId }) => {
-      if (!chatId) return;
-      socket.leave(`chat:${chatId}`);
+      const cid = Number(chatId);
+      if (!cid) return;
+      socket._verifiedChats.delete(cid);
+      if (socket._activeTypingChats.delete(cid)) {
+        const cached = socket._chatParticipantsCache.get(cid);
+        emitTypingState(cid, cached?.userIds, false);
+      }
+      socket.leave(`chat:${cid}`);
     });
 
     // ── user:join:community (Phase 12) ────────────────────────────────────────
@@ -455,6 +570,13 @@ export const initSocket = (httpServer) => {
     socket.on('disconnect', async () => {
       clearInterval(heartbeat);
       const disconnectUid = socket.userId;
+      if (socket._activeTypingChats?.size > 0) {
+        for (const cid of socket._activeTypingChats) {
+          const cached = socket._chatParticipantsCache.get(cid);
+          emitTypingState(cid, cached?.userIds, false);
+        }
+        socket._activeTypingChats.clear();
+      }
       if (disconnectUid) {
         const sockets = userSocketsMap.get(disconnectUid);
         if (sockets) {
@@ -511,9 +633,14 @@ export const broadcastMessage = async (io, chatId, message) => {
 
 export const revokeUserFromChatRoom = async (chatId, userId) => {
   if (!_io) return;
+  const cid = Number(chatId);
   const sockets = await _io.in(`user:${userId}`).fetchSockets();
-  await Promise.all(sockets.map((socket) => socket.leave(`chat:${chatId}`)));
-  _io.to(`user:${userId}`).emit('chat:access-revoked', { chatId: Number(chatId) });
+  await Promise.all(sockets.map((socket) => {
+    socket._verifiedChats?.delete(cid);
+    socket._chatParticipantsCache?.delete(cid);
+    return socket.leave(`chat:${cid}`);
+  }));
+  _io.to(`user:${userId}`).emit('chat:access-revoked', { chatId: cid });
 };
 
 
@@ -524,7 +651,9 @@ export const revokeUserFromSocietyRoom = async (societyId, userId) => {
   _io.to(`user:${userId}`).emit('society:access-revoked', { societyId: Number(societyId) });
 };
 
-export const isUserOnlineLocal = (userId) => userSocketsMap.has(String(userId));
+export const isUserOnlineLocal = (userId) =>
+  (userSocketsMap.get(Number(userId))?.size || 0) > 0 ||
+  (userSocketsMap.get(String(userId))?.size || 0) > 0;
 
 export const resetLocalPresenceMapForTests = () => {
   userSocketsMap.clear();

@@ -39,38 +39,39 @@ const handleMessageCreated = async (event, context = {}) => {
 
   const io = context.io;
   if (io && chatId) {
-    io.to(`chat:${chatId}`).emit('chat:message', {
+    const outboxMessagePayload = {
+      id: messageId,
       messageId,
+      chat_id: chatId,
       chatId,
+      sender_id: senderId,
       senderId,
       senderName,
+      message: content,
       content,
+      message_type: messageType,
       messageType,
+      created_at: event.created_at,
       createdAt: event.created_at,
-    });
-    logger.debug('OUTBOX', 'socket_broadcast_emitted', { chatId, messageId });
+    };
+    io.to(`chat:${chatId}`).emit('chat:message', outboxMessagePayload);
     try {
-      const ChatParticipant = (await import('../chat/chat_participant.model.js')).default;
+      const ChatParticipant = (await import('../chat_participant/chat_participant.model.js')).default;
       const participants = await ChatParticipant.findAll({
         where: { chat_id: chatId, is_deleted: false },
         attributes: ['user_id'],
       });
+      const userRooms = [];
       for (const p of participants) {
         if (Number(p.user_id) !== Number(senderId)) {
-          const payload = {
-            messageId,
-            chatId,
-            senderId,
-            senderName,
-            content,
-            messageType,
-            createdAt: event.created_at,
-          };
-          io.to(`user:${p.user_id}`).emit('chat:message', payload);
-          io.to(`user_${p.user_id}`).emit('chat:message', payload);
+          userRooms.push(`user:${p.user_id}`, `user_${p.user_id}`);
         }
       }
+      if (userRooms.length > 0) {
+        io.to(userRooms).emit('chat:message', outboxMessagePayload);
+      }
     } catch (_) {}
+    logger.debug('OUTBOX', 'socket_broadcast_emitted', { chatId, messageId });
   }
 
   await processorDeps.handleMessageCreatedPush(context, {

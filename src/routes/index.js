@@ -1,4 +1,5 @@
 import societyServiceAccessRoutes from '../modules/society_service_access/society_service_access.routes.js';
+import websiteLeadRoutes from '../modules/website_lead/website_lead.routes.js';
 import locationMasterRoutes from '../modules/location_master/location_master.routes.js';
 import adminLocationRoutes from '../modules/location_master/admin_district.routes.js';
 import locationImportRoutes from '../modules/location_master/location_import.routes.js';
@@ -198,6 +199,10 @@ router.use('/admin/locations/import', locationImportRoutes);
 router.use('/super-admin/locations/import', locationImportRoutes);
 // Society Service Access & Provider Approval
 router.use('/society-service-access', societyServiceAccessRoutes);
+
+// Website Demo Leads & Inquiries (Public POST + Admin CRUD)
+router.use('/website-leads', websiteLeadRoutes);
+router.use('/website-lead', websiteLeadRoutes);
 
 // Health check route
 router.get('/health', (req, res) => {

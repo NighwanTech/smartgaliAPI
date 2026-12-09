@@ -15,8 +15,8 @@ import { emitNotification, resolveDisplayName } from '../notification/notificati
 import { checkIdempotencyKey, storeIdempotencyKey } from '../../config/redis.js';
 import { auditMessageEdit, auditMessageDelete, auditMessageForward } from '../modules/../audit_log/audit_log.service.js';
 import { logger } from '../../utils/logger.js';
-import { normalizeMediaUrl } from '../../utils/mediaUrl.js';
-import { getIO } from '../../socket.js';
+import { normalizeMediaUrl, normalizeMediaPayload } from '../../utils/mediaUrl.js';
+import { getIO, isUserOnlineLocal } from '../../socket.js';
 import * as outboxService from '../outbox/outbox.service.js';
 import { publishOutboxEvent } from '../outbox/outbox.publisher.js';
 import {
@@ -249,48 +249,68 @@ export const sendMessage = async (messageData) => {
   const plainMsg = hydratedMessage.toJSON ? hydratedMessage.toJSON() : hydratedMessage;
   plainMsg.is_delivered = false;
   plainMsg.is_read = false;
+  const broadcastPayload = normalizeMediaPayload(plainMsg);
 
-  // Direct Socket.IO delivery check & real-time broadcast
+  // Direct Socket.IO real-time broadcast (MUST happen immediately before any receipt checks)
   try {
     const io = getIO();
     if (io) {
-      const otherParticipants = await ChatParticipant.findAll({
-        where: { chat_id, user_id: { [Op.ne]: sender_id }, is_deleted: false },
-        attributes: ['user_id'],
-      });
+      let otherParticipants = [];
+      try {
+        otherParticipants = await ChatParticipant.findAll({
+          where: { chat_id, user_id: { [Op.ne]: sender_id }, is_deleted: false },
+          attributes: ['user_id'],
+        });
+      } catch (partErr) {
+        logger.warn('MESSAGE', 'participants_lookup_failed', { chatId: chat_id, error: partErr.message });
+      }
 
-      let anyDelivered = false;
-      const now = new Date();
+      // Broadcast once across chat room AND every participant's user rooms (including sender multi-device)
+      const targetRooms = [`chat:${chat_id}`, `user:${sender_id}`, `user_${sender_id}`];
       for (const p of otherParticipants) {
-        const recipientSockets = await io.in(`user:${p.user_id}`).fetchSockets();
-        if (recipientSockets && recipientSockets.length > 0) {
-          anyDelivered = true;
-          await MessageReceipt.update(
-            { delivered_at: now },
-            { where: { message_id: newMessage.id, user_id: p.user_id, delivered_at: null } }
-          );
-          io.to(`user:${sender_id}`).emit('message:delivered', {
-            messageId: newMessage.id,
-            chatId: chat_id,
-            userId: p.user_id,
-            deliveredAt: now,
-          });
+        targetRooms.push(`user:${p.user_id}`, `user_${p.user_id}`);
+      }
+      io.to(targetRooms).emit('chat:message', broadcastPayload);
+
+      // Isolated delivery-receipt check with timeout guard so fetchSockets() issues
+      // can never delay or abort real-time chat:message delivery.
+      if (otherParticipants.length > 0) {
+        try {
+          let anyDelivered = false;
+          const now = new Date();
+          for (const p of otherParticipants) {
+            let onlineRecipient = isUserOnlineLocal(p.user_id);
+            if (!onlineRecipient) {
+              try {
+                const recipientSockets = await Promise.race([
+                  io.in(`user:${p.user_id}`).fetchSockets(),
+                  new Promise((resolve) => setTimeout(() => resolve([]), 1500)),
+                ]);
+                onlineRecipient = Array.isArray(recipientSockets) && recipientSockets.length > 0;
+              } catch (_) {}
+            }
+            if (onlineRecipient) {
+              anyDelivered = true;
+              await MessageReceipt.update(
+                { delivered_at: now },
+                { where: { message_id: newMessage.id, user_id: p.user_id, delivered_at: null } }
+              );
+              io.to(`user:${sender_id}`).emit('message:delivered', {
+                messageId: newMessage.id,
+                chatId: chat_id,
+                userId: p.user_id,
+                deliveredAt: now,
+              });
+            }
+          }
+
+          if (anyDelivered) {
+            plainMsg.is_delivered = true;
+            plainMsg.delivered_at = now;
+          }
+        } catch (receiptErr) {
+          logger.warn('MESSAGE', 'delivery_receipt_check_failed', { chatId: chat_id, error: receiptErr.message });
         }
-      }
-
-      if (anyDelivered) {
-        plainMsg.is_delivered = true;
-        plainMsg.delivered_at = now;
-      }
-
-      // Broadcast to active room members immediately
-      io.to(`chat:${chat_id}`).emit('chat:message', plainMsg);
-
-      // Enterprise: Also broadcast directly to participants' individual user rooms so
-      // unread badges, bottom navigation counters, and conversation lists update live
-      for (const p of otherParticipants) {
-        io.to(`user:${p.user_id}`).emit('chat:message', plainMsg);
-        io.to(`user_${p.user_id}`).emit('chat:message', plainMsg);
       }
     }
   } catch (socketErr) {

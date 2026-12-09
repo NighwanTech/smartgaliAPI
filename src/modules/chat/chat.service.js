@@ -16,6 +16,8 @@ import BusinessProfile from '../business_profile/business_profile.model.js';
 import path from 'path';
 import env from '../../config/env.js';
 import { normalizeMediaUrl } from '../../utils/mediaUrl.js';
+import { getOnlineFlagsForPush } from '../../infrastructure/presence/presence.js';
+import { isUserOnlineLocal } from '../../socket.js';
 
 const normalizeRecipientPhone = (value) => {
   const trimmed = String(value ?? '').trim();
@@ -80,25 +82,10 @@ export const resolveOneToOneTarget = async ({ targetUserId, phoneNumber }) => {
   return user.userId;
 };
 
-// ─── Helper: derive display name & avatar for one_to_one chats ───────────────
-const resolveOneToOneDetails = async (chatId, requestingUserId) => {
-  const other = await ChatParticipant.findOne({
-    where: { chat_id: chatId, user_id: { [Op.ne]: requestingUserId }, is_deleted: false },
-    include: [
-      {
-        model: User, as: 'user',
-        attributes: ['userId', 'userName', 'phone'],
-        include: [{ model: UserProfile, as: 'profile', attributes: ['fullName', 'avatarUrl', 'is_online', 'last_seen'] }],
-      },
-    ],
-  });
-  return other?.user ?? null;
-};
-
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. Get My Chats (Chat List Screen)
-//    Returns all chats for a user — sorted by last_message_at DESC,
-//    with last message preview, unread count, and online status.
+//    Returns all chats for a user — sorted by pinned + last_message_at DESC,
+//    with batched last message preview, unread count, member count, and live presence.
 // ─────────────────────────────────────────────────────────────────────────────
 export const getMyChats = async (userId) => {
   // Fetch all participant rows for this user
@@ -120,39 +107,115 @@ export const getMyChats = async (userId) => {
     order: [[{ model: Chat, as: 'chat' }, 'last_message_at', 'DESC']],
   });
 
-  // Hydrate each chat with last message + other-user details (for one_to_one)
-  const result = await Promise.all(
-    participations.map(async (p) => {
-      const chat = p.chat.toJSON();
+  const entries = participations
+    .map((p) => ({
+      p,
+      chat: typeof p.chat?.toJSON === 'function' ? p.chat.toJSON() : p.chat,
+    }))
+    .filter((entry) => entry.chat);
+  if (entries.length === 0) return [];
 
-      // Last message preview
-      let lastMessage = null;
-      if (chat.last_message_id) {
-        lastMessage = await Message.findOne({
-          where: { id: chat.last_message_id },
+  const allChatIds = [...new Set(entries.map((e) => e.chat.id).filter(Boolean))];
+  const lastMessageIds = [...new Set(entries.map((e) => e.chat.last_message_id).filter(Boolean))];
+  const oneToOneChatIds = [
+    ...new Set(
+      entries
+        .filter((e) => e.chat.chat_type === 'one_to_one')
+        .map((e) => e.chat.id)
+        .filter(Boolean),
+    ),
+  ];
+
+  // Batched hydration eliminates 2N per-chat queries for last message & 1:1 participant
+  const [lastMessages, otherParticipants, participantCountRows] = await Promise.all([
+    lastMessageIds.length > 0
+      ? Message.findAll({
+          where: { id: lastMessageIds },
           attributes: ['id', 'message', 'message_type', 'media_url', 'created_at', 'sender_id'],
           include: [{ model: User, as: 'sender', attributes: ['userId', 'userName'] }],
-        });
-      }
+        })
+      : Promise.resolve([]),
+    oneToOneChatIds.length > 0
+      ? ChatParticipant.findAll({
+          where: {
+            chat_id: oneToOneChatIds,
+            user_id: { [Op.ne]: userId },
+            is_deleted: false,
+          },
+          include: [
+            {
+              model: User,
+              as: 'user',
+              attributes: ['userId', 'userName', 'phone'],
+              include: [{ model: UserProfile, as: 'profile', attributes: ['fullName', 'avatarUrl', 'is_online', 'last_seen'] }],
+            },
+          ],
+        })
+      : Promise.resolve([]),
+    allChatIds.length > 0
+      ? ChatParticipant.findAll({
+          where: { chat_id: allChatIds, is_deleted: false },
+          attributes: ['chat_id', [fn('COUNT', col('id')), 'member_count']],
+          group: ['chat_id'],
+          raw: true,
+        }).catch(() => [])
+      : Promise.resolve([]),
+  ]);
 
-      // For one_to_one: resolve other participant's name, avatar, online status
-      let otherUser = null;
-      if (chat.chat_type === 'one_to_one') {
-        otherUser = await resolveOneToOneDetails(chat.id, userId);
-      }
-
-      return {
-        ...chat,
-        unread_count:   p.unread_count,
-        is_pinned_by_me: p.is_pinned,
-        is_muted:       p.is_muted,
-        muted_until:    p.muted_until,
-        nickname:       p.nickname,
-        last_message:   lastMessage,
-        other_user:     otherUser,   // null for group chats
-      };
-    })
+  const lastMessageById = new Map(lastMessages.map((m) => [Number(m.id), m]));
+  const otherUserByChatId = new Map(
+    otherParticipants
+      .filter((row) => row.user)
+      .map((row) => [Number(row.chat_id), row.user]),
   );
+  const participantCountByChatId = new Map(
+    (Array.isArray(participantCountRows) ? participantCountRows : []).map((row) => [
+      Number(row.chat_id),
+      Number(row.member_count) || 0,
+    ]),
+  );
+
+  const result = entries.map(({ p, chat }) => ({
+    ...chat,
+    participant_count: participantCountByChatId.get(Number(chat.id)) ?? null,
+    unread_count:      p.unread_count,
+    is_pinned_by_me:   p.is_pinned,
+    is_muted:          p.is_muted,
+    muted_until:       p.muted_until,
+    nickname:          p.nickname,
+    last_message:      chat.last_message_id
+      ? (lastMessageById.get(Number(chat.last_message_id)) ?? null)
+      : null,
+    other_user: chat.chat_type === 'one_to_one'
+      ? (otherUserByChatId.get(Number(chat.id)) ?? null)
+      : null,
+  }));
+
+  // Overlay live Redis/socket online presence onto one_to_one other_user profiles
+  const otherUserIds = result
+    .map((c) => Number(c.other_user?.userId))
+    .filter((id) => Number.isFinite(id) && id > 0);
+  if (otherUserIds.length > 0) {
+    let liveFlags = new Map();
+    try {
+      liveFlags = await getOnlineFlagsForPush(otherUserIds);
+    } catch (_) {}
+
+    for (const item of result) {
+      const uid = Number(item.other_user?.userId);
+      if (!uid) continue;
+      const isLiveOnline = isUserOnlineLocal(uid) || liveFlags.get(uid) === true;
+      const plainOther = typeof item.other_user.toJSON === 'function'
+        ? item.other_user.toJSON()
+        : { ...item.other_user };
+      if (plainOther.profile && typeof plainOther.profile === 'object') {
+        plainOther.profile = { ...plainOther.profile, is_online: isLiveOnline };
+      } else {
+        plainOther.is_online = isLiveOnline;
+      }
+      item.other_user = plainOther;
+    }
+  }
 
   // Sort: pinned first, then by last_message_at
   return result.sort((a, b) => {
