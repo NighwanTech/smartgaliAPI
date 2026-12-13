@@ -1,7 +1,7 @@
 import express from 'express';
 import * as serviceCategoryController from './service_category.controller.js';
 import { uploadImage } from '../../utils/fileUpload.js';
-import { authenticate, optionalAuthenticate, isSuperAdminUser } from '../../middleware/auth.middleware.js';
+import { authenticate, optionalAuthenticate, isSuperAdminUser, requireProviderOrAdmin } from '../../middleware/auth.middleware.js';
 import { hasPermission } from '../permission/permission.service.js';
 import { errorResponse } from '../../utils/response.js';
 import { validateBody } from '../../middleware/validation.middleware.js';
@@ -55,8 +55,8 @@ router.put('/kyc-document-types/:id', authenticate, requireCategoryManagement, s
 router.delete('/kyc-document-types/:id', authenticate, requireCategoryManagement, serviceCategoryController.deleteDocumentType);
 
 // ── Subcategory Requests APIs ───────────────────────────────────────────────
-router.post('/request-subcategory', authenticate, serviceCategoryController.requestSubcategory);
-router.get('/subcategory-requests/my', authenticate, serviceCategoryController.getMySubcategoryRequests);
+router.post('/request-subcategory', authenticate, requireProviderOrAdmin, serviceCategoryController.requestSubcategory);
+router.get('/subcategory-requests/my', authenticate, requireProviderOrAdmin, serviceCategoryController.getMySubcategoryRequests);
 router.get('/subcategory-requests/all', authenticate, requireCategoryManagement, serviceCategoryController.listSubcategoryRequests);
 router.put('/subcategory-requests/:id/review', authenticate, requireCategoryManagement, serviceCategoryController.reviewSubcategoryRequest);
 

@@ -1,6 +1,6 @@
 import express from 'express';
 import * as orderController from './business_order.controller.js';
-import { authenticate, optionalAuthenticate } from '../../middleware/auth.middleware.js';
+import { authenticate, optionalAuthenticate, requireBusinessOwnerOrAdmin, requireAuthenticatedNonGuest } from '../../middleware/auth.middleware.js';
 import { requireBusinessOwnership } from '../../middleware/businessAuth.middleware.js';
 import { validateBody } from '../../middleware/validation.middleware.js';
 import {
@@ -28,18 +28,18 @@ router.post('/razorpay/webhook', orderController.handleRazorpayWebhook);
 router.use(authenticate);
 
 // Customer / Resident order endpoints
-router.post('/', validateBody(createOrderSchema), orderController.createOrder);
-router.get('/my', orderController.getMyOrders);
+router.post('/', requireAuthenticatedNonGuest, validateBody(createOrderSchema), orderController.createOrder);
+router.get('/my', requireAuthenticatedNonGuest, orderController.getMyOrders);
 
 // Business Owner order dashboard endpoint
-router.get('/business/:businessId', requireBusinessOwnership, orderController.getBusinessOrders);
+router.get('/business/:businessId', requireBusinessOwnerOrAdmin, requireBusinessOwnership, orderController.getBusinessOrders);
 
 // Single order detail, lifecycle updates & refunds
-router.get('/:id', orderController.getOrderById);
-router.post('/:id/cancel', validateBody(cancelOrderSchema), orderController.cancelOrderByCustomer);
-router.patch('/:id/status', validateBody(updateOrderStatusSchema), orderController.updateOrderStatus);
-router.post('/:id/status', validateBody(updateOrderStatusSchema), orderController.updateOrderStatus);
-router.post('/:id/refund', validateBody(refundOrderSchema), orderController.refundOrderPayment);
+router.get('/:id', requireAuthenticatedNonGuest, orderController.getOrderById);
+router.post('/:id/cancel', requireAuthenticatedNonGuest, validateBody(cancelOrderSchema), orderController.cancelOrderByCustomer);
+router.patch('/:id/status', requireBusinessOwnerOrAdmin, validateBody(updateOrderStatusSchema), orderController.updateOrderStatus);
+router.post('/:id/status', requireBusinessOwnerOrAdmin, validateBody(updateOrderStatusSchema), orderController.updateOrderStatus);
+router.post('/:id/refund', requireBusinessOwnerOrAdmin, validateBody(refundOrderSchema), orderController.refundOrderPayment);
 
 export default router;
 

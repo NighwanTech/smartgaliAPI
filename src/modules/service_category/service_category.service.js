@@ -10,6 +10,7 @@ export const createCategory = async (categoryData, imageFile, adminUserId) => {
     serviceCategoryName: categoryData.serviceCategoryName,
     serviceCategoryImage: imageUrl,
     remark: categoryData.remark,
+    kyc_configured: Boolean(categoryData.kyc_configured),
     created_by: adminUserId,
   });
 
@@ -349,6 +350,7 @@ export const updateCategory = async (id, categoryData, imageFile, adminUserId) =
     serviceCategoryName: categoryData.serviceCategoryName ?? category.serviceCategoryName,
     remark: categoryData.remark ?? category.remark,
     is_active: categoryData.is_active !== undefined ? categoryData.is_active : category.is_active,
+    ...(categoryData.kyc_configured !== undefined ? { kyc_configured: Boolean(categoryData.kyc_configured) } : {}),
     updated_by: adminUserId,
     updatedAt: new Date(),
   };

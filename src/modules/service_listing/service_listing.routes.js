@@ -1,7 +1,7 @@
 import express from 'express';
 import { uploadImage } from '../../utils/fileUpload.js';
 import * as serviceListingController from './service_listing.controller.js';
-import { authenticate, optionalAuthenticate, requireGlobalAdmin } from '../../middleware/auth.middleware.js';
+import { authenticate, optionalAuthenticate, requireGlobalAdmin, requireProviderOrAdmin } from '../../middleware/auth.middleware.js';
 import { validateBody, validateQuery } from '../../middleware/validation.middleware.js';
 import { errorResponse } from '../../utils/response.js';
 import env from '../../config/env.js';
@@ -11,6 +11,8 @@ import {
   moderateListingSchema,
   queryListingsSchema,
   coverageAreaItemSchema,
+  slotConfigSchema,
+  dateSlotOverrideActionSchema,
 } from './service_listing.validation.js';
 
 const router = express.Router();
@@ -33,9 +35,6 @@ export const authenticateOrDevBypass = async (req, res, next) => {
         }
         return next(err);
       }
-      if (isDevBypass && req.user && (req.user.userRole === 'resident' || !req.user.userRole)) {
-        req.user.userRole = 'provider';
-      }
       return next();
     });
   }
@@ -57,7 +56,7 @@ export const authenticateOrDevBypass = async (req, res, next) => {
 
 // ── Provider Own Listings ────────────────────────────────────────────────────
 
-router.get('/my/listings', authenticateOrDevBypass, serviceListingController.getMyListings);
+router.get('/my/listings', authenticateOrDevBypass, requireProviderOrAdmin, serviceListingController.getMyListings);
 
 // ── Admin Moderation ─────────────────────────────────────────────────────────
 
@@ -73,9 +72,9 @@ router.get('/:id', optionalAuthenticate, serviceListingController.getListingById
 router.post('/:id/calculate-price', optionalAuthenticate, serviceListingController.calculatePrice);
 router.all('/:id/check-coverage', optionalAuthenticate, serviceListingController.checkCoverage);
 router.get('/:id/coverage', optionalAuthenticate, serviceListingController.getListingCoverage);
-router.post('/:id/coverage', authenticateOrDevBypass, validateBody(coverageAreaItemSchema), serviceListingController.addListingCoverage);
-router.put('/:id/coverage/:areaId', authenticateOrDevBypass, validateBody(coverageAreaItemSchema), serviceListingController.updateListingCoverage);
-router.delete('/:id/coverage/:areaId', authenticateOrDevBypass, serviceListingController.deleteListingCoverage);
+router.post('/:id/coverage', authenticateOrDevBypass, requireProviderOrAdmin, validateBody(coverageAreaItemSchema), serviceListingController.addListingCoverage);
+router.put('/:id/coverage/:areaId', authenticateOrDevBypass, requireProviderOrAdmin, validateBody(coverageAreaItemSchema), serviceListingController.updateListingCoverage);
+router.delete('/:id/coverage/:areaId', authenticateOrDevBypass, requireProviderOrAdmin, serviceListingController.deleteListingCoverage);
 router.post('/:id/favorite', optionalAuthenticate, serviceListingController.toggleFavorite);
 
 // ── Step 5: Enterprise Media & KYC Routes ────────────────────────────────────
@@ -84,6 +83,7 @@ router.get('/:id/media', optionalAuthenticate, serviceListingController.getListi
 router.post(
   '/:id/media',
   authenticateOrDevBypass,
+  requireProviderOrAdmin,
   uploadImage('services').fields([
     { name: 'photo', maxCount: 1 },
     { name: 'image', maxCount: 1 },
@@ -91,17 +91,20 @@ router.post(
   ]),
   serviceListingController.uploadListingMedia
 );
-router.delete('/:id/media/:mediaId', authenticateOrDevBypass, serviceListingController.deleteListingMedia);
-router.get('/:id/kyc-status', authenticateOrDevBypass, serviceListingController.getListingKycStatus);
-router.post('/:id/submit', authenticateOrDevBypass, serviceListingController.submitListingForReview);
+router.delete('/:id/media/:mediaId', authenticateOrDevBypass, requireProviderOrAdmin, serviceListingController.deleteListingMedia);
+router.get('/:id/kyc-status', authenticateOrDevBypass, requireProviderOrAdmin, serviceListingController.getListingKycStatus);
+router.post('/:id/submit', authenticateOrDevBypass, requireProviderOrAdmin, serviceListingController.submitListingForReview);
 
 
 // ── Provider Listing CRUD ────────────────────────────────────────────────────
 
-router.post('/', authenticateOrDevBypass, validateBody(createListingSchema), serviceListingController.createListing);
-router.put('/:id', authenticateOrDevBypass, validateBody(updateListingSchema), serviceListingController.updateListing);
-router.patch('/:id/pause', authenticateOrDevBypass, serviceListingController.pauseListing);
-router.patch('/:id/resume', authenticateOrDevBypass, serviceListingController.resumeListing);
-router.delete('/:id', authenticateOrDevBypass, serviceListingController.deleteListing);
+router.post('/', authenticateOrDevBypass, requireProviderOrAdmin, validateBody(createListingSchema), serviceListingController.createListing);
+router.get('/:id/slot-inventory', authenticateOrDevBypass, requireProviderOrAdmin, serviceListingController.getListingSlotInventory);
+router.put('/:id/slot-config', authenticateOrDevBypass, requireProviderOrAdmin, validateBody(slotConfigSchema), serviceListingController.updateListingSlotConfig);
+router.patch('/:id/slots/date-override', authenticateOrDevBypass, requireProviderOrAdmin, validateBody(dateSlotOverrideActionSchema), serviceListingController.updateListingDateSlotOverride);
+router.put('/:id', authenticateOrDevBypass, requireProviderOrAdmin, validateBody(updateListingSchema), serviceListingController.updateListing);
+router.patch('/:id/pause', authenticateOrDevBypass, requireProviderOrAdmin, serviceListingController.pauseListing);
+router.patch('/:id/resume', authenticateOrDevBypass, requireProviderOrAdmin, serviceListingController.resumeListing);
+router.delete('/:id', authenticateOrDevBypass, requireProviderOrAdmin, serviceListingController.deleteListing);
 
 export default router;

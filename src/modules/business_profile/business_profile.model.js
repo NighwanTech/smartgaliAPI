@@ -122,7 +122,7 @@ const BusinessProfile = sequelize.define(
       defaultValue: 'PUBLIC',
     },
     default_radius_km: {
-      type: DataTypes.DECIMAL(6, 2),
+      type: DataTypes.DECIMAL(10, 2),
       allowNull: false,
       defaultValue: 10.0,
     },

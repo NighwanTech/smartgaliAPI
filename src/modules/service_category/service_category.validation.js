@@ -4,6 +4,7 @@ export const createCategorySchema = Joi.object({
   serviceCategoryName: Joi.string().trim().min(2).max(100).required(),
   serviceCategoryImage: Joi.string().allow(null, '').optional(),
   remark: Joi.string().trim().max(500).allow(null, '').optional(),
+  kyc_configured: Joi.boolean().optional(),
 });
 
 export const updateCategorySchema = Joi.object({
@@ -11,6 +12,7 @@ export const updateCategorySchema = Joi.object({
   serviceCategoryImage: Joi.string().allow(null, '').optional(),
   is_active: Joi.boolean().optional(),
   remark: Joi.string().trim().max(500).allow(null, '').optional(),
+  kyc_configured: Joi.boolean().optional(),
 });
 
 export const createSubcategorySchema = Joi.object({

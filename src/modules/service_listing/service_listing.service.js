@@ -3,12 +3,19 @@ import ServiceListingMedia, { SERVICE_MEDIA_STATUS } from './service_listing_med
 import { getImageUrl, removeLocalUpload } from '../../utils/fileUpload.js';
 import SocietyServiceAccess from '../society_service_access/society_service_access.model.js';
 import { calculateAuthoritativeServicePrice } from './service_pricing.service.js';
+import {
+  ensureServiceListingSlotSchemaReady,
+  getAvailableSlotsForDate,
+  parseClockMinutes,
+  formatMinutesTo24h,
+} from '../service_booking/service_duration.service.js';
 import { Op } from 'sequelize';
 import ServiceListing from './service_listing.model.js';
 import ServiceProviderProfile from '../service_provider_profile/service_provider_profile.model.js';
 import ServiceCategory from '../service_category/service_category.model.js';
 import ServiceSubcategory from '../service_category/service_subcategory.model.js';
 import User from '../user/user.model.js';
+import UserProfile from '../userProfile/userProfile.model.js';
 import { getOrCreateProviderProfile } from '../service_provider_profile/service_provider_profile.service.js';
 import { audit } from '../audit_log/audit_log.service.js';
 import { emitNotification } from '../notification/notification.service.js';
@@ -50,6 +57,7 @@ async function syncListingCoverageAreas({
   listingCoverageScope = 'PUBLIC',
   providerProfile = null,
 }) {
+  await businessCoverageService.ensureCoverageRadiusSchemaReady();
   const providerServiceArea = (() => {
     let sa = providerProfile?.service_area;
     if (typeof sa === 'string') {
@@ -64,7 +72,7 @@ async function syncListingCoverageAreas({
     let resolvedRadiusKm = null;
 
     // 1. Radius authority: Master radius_option_id always overrides client radius_km;
-    //    custom radius (0.5 - 150 km) is allowed only when radius_option_id is omitted.
+    //    unrestricted custom radius (>= 0.5 km) is allowed when radius_option_id is omitted.
     if (area.radius_option_id) {
       const ro = await validateMasterRecord(ServiceRadiusOption, area.radius_option_id, 'Radius Option');
       resolvedRadiusKm = Number(ro.radius_km);
@@ -73,8 +81,8 @@ async function syncListingCoverageAreas({
       const rawCustom = area.custom_radius_km ?? area.resolved_radius_km ?? area.radius_km;
       if (rawCustom != null && rawCustom !== '') {
         const parsedCustom = Number(rawCustom);
-        if (!Number.isFinite(parsedCustom) || parsedCustom < 0.5 || parsedCustom > 150) {
-          const error = new Error('Custom service radius must be between 0.5 and 150 km.');
+        if (!Number.isFinite(parsedCustom) || parsedCustom < 0.5) {
+          const error = new Error('Custom service radius must be at least 0.5 km.');
           error.statusCode = 400;
           throw error;
         }
@@ -226,6 +234,10 @@ export const listingMasterIncludes = [
 ];
 
 export const createListing = async (listingData, actorUser) => {
+  await ensureServiceListingSlotSchemaReady();
+  if (listingData.slot_config !== undefined && listingData.slot_config !== null) {
+    listingData.slot_config = sanitizeAndValidateSlotConfig(listingData.slot_config);
+  }
   const actorId = (typeof actorUser === 'object' && actorUser !== null)
     ? (actorUser.id || actorUser.userId)
     : (actorUser || listingData.created_by || listingData.provider_id);
@@ -584,6 +596,10 @@ export const createListing = async (listingData, actorUser) => {
 };
 
 export const updateListing = async (id, updateData, actorUser) => {
+  await ensureServiceListingSlotSchemaReady();
+  if (updateData.slot_config !== undefined && updateData.slot_config !== null) {
+    updateData.slot_config = sanitizeAndValidateSlotConfig(updateData.slot_config);
+  }
   const actorId = (typeof actorUser === 'object' && actorUser !== null)
     ? (actorUser.id || actorUser.userId)
     : (actorUser || null);
@@ -852,6 +868,7 @@ export const moderateListing = async (id, { moderation_status, moderation_remark
 };
 
 export const getListingById = async (id) => {
+  await ensureServiceListingSlotSchemaReady();
   const listing = await ServiceListing.findOne({
     where: { id, is_deleted: false },
     include: [
@@ -992,6 +1009,7 @@ function compareListingsByDiscoveryPriority(a, b, { hasDistanceSort = false } = 
 }
 
 export const getAllListings = async (query = {}) => {
+  await ensureServiceListingSlotSchemaReady();
   const {
     category_id,
     service_subcategory_id,
@@ -1106,7 +1124,17 @@ export const getAllListings = async (query = {}) => {
         model: ServiceProviderProfile,
         as: 'provider',
         where: { is_deleted: false },
-        include: [{ model: User, as: 'user', attributes: ['userId', 'userName', 'phone'] }],
+        include: [{
+          model: User,
+          as: 'user',
+          attributes: ['userId', 'userName', 'phone'],
+          include: [{
+            model: UserProfile,
+            as: 'profile',
+            attributes: ['fullName'],
+            required: false,
+          }],
+        }],
       },
       ...listingMasterIncludes,
     ],
@@ -1140,22 +1168,74 @@ export const getAllListings = async (query = {}) => {
       try { sa = JSON.parse(sa); } catch (_) { sa = null; }
     }
 
-    // Enterprise Multi-Field Search Filter (Title, Description, Category, Subcategory, Provider Name, Business Name)
+    // Enterprise Multi-Field Token Search & Relevance Scoring
+    // Matches multi-word queries across Title, Description, Category, Subcategory, Provider Name/Profile, Business Name, Highlights, Packages, Add-ons & Localities
+    let searchScore = 0;
     if (search && typeof search === 'string' && search.trim().length > 0) {
       const q = search.trim().toLowerCase();
-      const titleMatch = (r.title || '').toLowerCase().includes(q);
-      const descMatch = (r.description || '').toLowerCase().includes(q);
-      const catMatch = (r.category?.serviceCategoryName || '').toLowerCase().includes(q);
-      const subcatMatch = (r.subcategory?.service_subcategory_name || r.subcategory?.name || '').toLowerCase().includes(q);
-      const provNameMatch = (provider.user?.userName || '').toLowerCase().includes(q);
-      const provBizMatch = (provider.business_name || '').toLowerCase().includes(q);
-      const provTypeMatch = (provider.provider_type || '').toLowerCase().includes(q);
-      const localityMatch = Array.isArray(sa?.localities) && sa.localities.some(l => String(l).toLowerCase().includes(q));
+      const tokens = q.split(/\s+/).filter(Boolean);
 
-      if (!titleMatch && !descMatch && !catMatch && !subcatMatch && !provNameMatch && !provBizMatch && !provTypeMatch && !localityMatch) {
+      const titleLower = (r.title || '').toLowerCase();
+      const descLower = (r.description || '').toLowerCase();
+      const catLower = (r.category?.serviceCategoryName || '').toLowerCase();
+      const subcatLower = (r.subcategory?.service_subcategory_name || r.subcategory?.name || '').toLowerCase();
+      const provNameLower = (provider.user?.userName || '').toLowerCase();
+      const provFullNameLower = (provider.user?.profile?.fullName || '').toLowerCase();
+      const provBizLower = (provider.business_name || '').toLowerCase();
+      const provTypeLower = (provider.provider_type || '').toLowerCase();
+      const localitiesLower = Array.isArray(sa?.localities)
+        ? sa.localities.map(l => String(l).toLowerCase()).join(' ')
+        : '';
+      const highlightsLower = Array.isArray(r.highlights)
+        ? r.highlights.map(h => String(h).toLowerCase()).join(' ')
+        : String(r.highlights || '').toLowerCase();
+      const packagesLower = Array.isArray(r.packages)
+        ? r.packages.map(p => `${p?.name || ''} ${p?.description || ''}`.toLowerCase()).join(' ')
+        : '';
+      const addonsLower = Array.isArray(r.addons)
+        ? r.addons.map(a => String(a?.name || '').toLowerCase()).join(' ')
+        : '';
+
+      const haystack = [
+        titleLower,
+        descLower,
+        catLower,
+        subcatLower,
+        provNameLower,
+        provFullNameLower,
+        provBizLower,
+        provTypeLower,
+        localitiesLower,
+        highlightsLower,
+        packagesLower,
+        addonsLower,
+      ].join(' ');
+
+      const allTokensMatch = tokens.every((tok) => haystack.includes(tok));
+      if (!allTokensMatch) {
         continue;
       }
+
+      if (titleLower === q) searchScore += 120;
+      else if (titleLower.startsWith(q)) searchScore += 80;
+      else if (titleLower.includes(q)) searchScore += 45;
+
+      if (catLower.startsWith(q) || subcatLower.startsWith(q)) searchScore += 40;
+      else if (catLower.includes(q) || subcatLower.includes(q)) searchScore += 25;
+
+      if (provNameLower.includes(q) || provFullNameLower.includes(q) || provBizLower.includes(q)) {
+        searchScore += 30;
+      }
+
+      for (const tok of tokens) {
+        if (titleLower.includes(tok)) searchScore += 8;
+        if (catLower.includes(tok) || subcatLower.includes(tok)) searchScore += 5;
+        if (provNameLower.includes(tok) || provBizLower.includes(tok)) searchScore += 4;
+      }
+
+      if (provider.is_verified) searchScore += 6;
     }
+    r._search_score = searchScore;
 
     // Enterprise Verified Provider Filter: public discovery requires verified providers by default
     const allowUnverified =
@@ -1433,6 +1513,7 @@ export const getAllListings = async (query = {}) => {
 
   // 7. Enterprise Sorting (Sort by distance with Business-parity ranking, rating, price, or newest)
   const sortBy = query.sort_by || query.sort;
+  const hasSearchQuery = Boolean(search && typeof search === 'string' && search.trim().length > 0);
   if (sortBy === 'price_asc') {
     filteredRows.sort((a, b) => (Number(a.price) || 0) - (Number(b.price) || 0));
   } else if (sortBy === 'price_desc') {
@@ -1441,6 +1522,13 @@ export const getAllListings = async (query = {}) => {
     filteredRows.sort((a, b) => (Number(b.provider?.rating) || 0) - (Number(a.provider?.rating) || 0));
   } else if (sortBy === 'newest') {
     filteredRows.sort((a, b) => (Number(b.id) - Number(a.id)));
+  } else if (hasSearchQuery && !sortBy) {
+    const hasDistanceSort = custLat != null && custLng != null;
+    filteredRows.sort((a, b) => {
+      const scoreDiff = (b._search_score || 0) - (a._search_score || 0);
+      if (scoreDiff !== 0) return scoreDiff;
+      return compareListingsByDiscoveryPriority(a, b, { hasDistanceSort });
+    });
   } else {
     const hasDistanceSort = sortBy === 'distance' || (custLat != null && custLng != null);
     filteredRows.sort((a, b) => compareListingsByDiscoveryPriority(a, b, { hasDistanceSort }));
@@ -1472,6 +1560,7 @@ export const getAllListings = async (query = {}) => {
   for (const row of filteredRows) {
     delete row._has_explicit_coverage;
     delete row._has_locality_match;
+    delete row._search_score;
   }
 
   // 9. Pagination (Business-parity default limit = 50)
@@ -1492,6 +1581,7 @@ export const getAllListings = async (query = {}) => {
 };
 
 export const getMyListings = async (actorUserOrId) => {
+  await ensureServiceListingSlotSchemaReady();
   const actorId = (typeof actorUserOrId === 'object' && actorUserOrId !== null)
     ? (actorUserOrId.id || actorUserOrId.userId)
     : actorUserOrId;
@@ -1993,6 +2083,7 @@ export const submitServiceListingForReview = async (serviceId, actorUser) => {
  * Admin Service: Get all listings across all providers and statuses with filters and pagination
  */
 export const getAdminAllListings = async (query = {}) => {
+  await ensureServiceListingSlotSchemaReady();
   const {
     moderation_status,
     category_id,
@@ -2419,6 +2510,190 @@ export const deleteListingCoverageArea = async (listingId, areaId, user) => {
   await invalidateListingCoverageCache(listingId);
 
   return { success: true, message: 'Coverage area deleted successfully.' };
+};
+
+function sanitizeAndValidateSlotConfig(raw) {
+  if (raw == null) return null;
+  let cfg = raw;
+  if (typeof raw === 'string') {
+    try {
+      cfg = JSON.parse(raw);
+    } catch (_) {
+      const err = new Error('Invalid slot_config JSON payload.');
+      err.statusCode = 400;
+      throw err;
+    }
+  }
+  if (!cfg || typeof cfg !== 'object') return null;
+
+  const openMin = cfg.openingTime ? parseClockMinutes(String(cfg.openingTime)) : null;
+  const closeMin = cfg.closingTime ? parseClockMinutes(String(cfg.closingTime)) : null;
+  if (openMin != null && closeMin != null && closeMin <= openMin) {
+    const err = new Error('Closing time must be later than opening time.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  if (cfg.lunchBreak && cfg.lunchBreak.enabled !== false) {
+    const ls = cfg.lunchBreak.startTime ? parseClockMinutes(String(cfg.lunchBreak.startTime)) : null;
+    const le = cfg.lunchBreak.endTime ? parseClockMinutes(String(cfg.lunchBreak.endTime)) : null;
+    if (ls != null && le != null && le <= ls) {
+      const err = new Error('Lunch break end time must be later than start time.');
+      err.statusCode = 400;
+      throw err;
+    }
+  }
+
+  const normalizedCustomSlots = [];
+  if (Array.isArray(cfg.customSlots)) {
+    for (let i = 0; i < cfg.customSlots.length; i++) {
+      const slot = cfg.customSlots[i];
+      if (!slot || typeof slot !== 'object') continue;
+      const sMin = parseClockMinutes(String(slot.startTime || ''));
+      const eMin = parseClockMinutes(String(slot.endTime || ''));
+      if (sMin == null || eMin == null || eMin <= sMin) {
+        const err = new Error(`Custom slot #${i + 1} must have a valid end time after start time.`);
+        err.statusCode = 400;
+        throw err;
+      }
+      normalizedCustomSlots.push({
+        id: String(slot.id || `custom_${i + 1}_${sMin}_${eMin}`),
+        startTime: formatMinutesTo24h(sMin),
+        endTime: formatMinutesTo24h(eMin),
+        label: slot.label ? String(slot.label).trim() : null,
+        capacity: Math.max(1, Number(slot.capacity) || Number(cfg.capacity) || 1),
+        isActive: slot.isActive !== false,
+        weekdays: Array.isArray(slot.weekdays)
+          ? slot.weekdays.map(Number).filter((d) => d >= 1 && d <= 7)
+          : undefined,
+      });
+    }
+  }
+
+  return {
+    ...cfg,
+    schedulingMode: ['AUTO', 'CUSTOM', 'HYBRID'].includes(String(cfg.schedulingMode || 'AUTO').toUpperCase())
+      ? String(cfg.schedulingMode || 'AUTO').toUpperCase()
+      : 'AUTO',
+    customSlots: normalizedCustomSlots,
+  };
+}
+
+const assertCanManageListingSlots = async (listingId, actorUser) => {
+  await ensureServiceListingSlotSchemaReady();
+  const actorId = actorUser?.id || actorUser?.userId;
+  const isAdmin = isGlobalAdminUser(actorUser);
+  const listing = await ServiceListing.findOne({
+    where: { id: listingId, is_deleted: false },
+    include: [{ model: ServiceProviderProfile, as: 'provider' }],
+  });
+  if (!listing) {
+    const err = new Error('Service listing not found');
+    err.statusCode = 404;
+    throw err;
+  }
+  const ownerUserId = listing.provider?.user_id != null ? Number(listing.provider.user_id) : null;
+  if (!isAdmin && (!ownerUserId || ownerUserId !== Number(actorId))) {
+    const err = new Error('Forbidden: You can only manage slots for your own service listings.');
+    err.statusCode = 403;
+    throw err;
+  }
+  return { listing, actorId };
+};
+
+export const getListingSlotInventory = async (listingId, targetDateStr, actorUser) => {
+  await assertCanManageListingSlots(listingId, actorUser);
+  return await getAvailableSlotsForDate(listingId, targetDateStr);
+};
+
+export const updateListingSlotConfig = async (listingId, slotConfigData, actorUser) => {
+  const { listing, actorId } = await assertCanManageListingSlots(listingId, actorUser);
+  const validatedConfig = sanitizeAndValidateSlotConfig(slotConfigData);
+  await listing.update({
+    slot_config: validatedConfig,
+    updated_by: actorId,
+    updatedAt: new Date(),
+  });
+  return await getListingById(listingId);
+};
+
+export const updateListingDateSlotOverride = async (listingId, payload, actorUser) => {
+  const { listing, actorId } = await assertCanManageListingSlots(listingId, actorUser);
+  const targetDate = String(payload.date || '').trim();
+  const existingConfig = (listing.slot_config && typeof listing.slot_config === 'object')
+    ? { ...listing.slot_config }
+    : { schedulingMode: 'AUTO', customSlots: [], disabledDefaultSlots: [], dateOverrides: {} };
+
+  const dateOverrides = (existingConfig.dateOverrides && typeof existingConfig.dateOverrides === 'object')
+    ? { ...existingConfig.dateOverrides }
+    : {};
+  const dayEntry = (dateOverrides[targetDate] && typeof dateOverrides[targetDate] === 'object')
+    ? { ...dateOverrides[targetDate] }
+    : { isClosed: false, blockedSlots: [], slotCapacityOverrides: {}, extraSlots: [] };
+
+  if (payload.isClosed !== undefined) {
+    dayEntry.isClosed = Boolean(payload.isClosed);
+    if (payload.reason !== undefined) dayEntry.reason = payload.reason || null;
+  }
+
+  const slotKey = payload.slot ? String(payload.slot).trim() : null;
+  if (slotKey) {
+    const blockedSet = new Set(Array.isArray(dayEntry.blockedSlots) ? dayEntry.blockedSlots.map(String) : []);
+    if (payload.isBlocked === true) blockedSet.add(slotKey);
+    else if (payload.isBlocked === false) blockedSet.delete(slotKey);
+    dayEntry.blockedSlots = Array.from(blockedSet);
+
+    if (payload.capacityOverride !== undefined) {
+      const capMap = (dayEntry.slotCapacityOverrides && typeof dayEntry.slotCapacityOverrides === 'object')
+        ? { ...dayEntry.slotCapacityOverrides }
+        : {};
+      if (payload.capacityOverride === null) {
+        delete capMap[slotKey];
+      } else {
+        capMap[slotKey] = Math.max(0, Math.min(50, Number(payload.capacityOverride)));
+      }
+      dayEntry.slotCapacityOverrides = capMap;
+    }
+  }
+
+  if (payload.extraSlot && typeof payload.extraSlot === 'object') {
+    const sMin = parseClockMinutes(String(payload.extraSlot.startTime || ''));
+    const eMin = parseClockMinutes(String(payload.extraSlot.endTime || ''));
+    if (sMin == null || eMin == null || eMin <= sMin) {
+      const err = new Error('Extra custom slot must have an end time later than start time.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const existingExtras = Array.isArray(dayEntry.extraSlots) ? [...dayEntry.extraSlots] : [];
+    const newExtra = {
+      id: String(payload.extraSlot.id || `extra_${Date.now()}_${sMin}`),
+      startTime: formatMinutesTo24h(sMin),
+      endTime: formatMinutesTo24h(eMin),
+      label: payload.extraSlot.label ? String(payload.extraSlot.label).trim() : 'Custom Slot',
+      capacity: Math.max(1, Number(payload.extraSlot.capacity) || 1),
+      isActive: true,
+    };
+    const replaceIdx = existingExtras.findIndex((e) => e.id === newExtra.id);
+    if (replaceIdx >= 0) existingExtras[replaceIdx] = newExtra;
+    else existingExtras.push(newExtra);
+    dayEntry.extraSlots = existingExtras;
+  }
+
+  if (payload.removeExtraSlotId) {
+    const existingExtras = Array.isArray(dayEntry.extraSlots) ? dayEntry.extraSlots : [];
+    dayEntry.extraSlots = existingExtras.filter((e) => String(e.id) !== String(payload.removeExtraSlotId));
+  }
+
+  dateOverrides[targetDate] = dayEntry;
+  existingConfig.dateOverrides = dateOverrides;
+
+  await listing.update({
+    slot_config: existingConfig,
+    updated_by: actorId,
+    updatedAt: new Date(),
+  });
+
+  return await getAvailableSlotsForDate(listingId, targetDate);
 };
 
 

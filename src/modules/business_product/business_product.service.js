@@ -201,6 +201,148 @@ const parseJsonArray = (val) => {
   return [];
 };
 
+const splitOutsideParens = (input, delimiter = '/') => {
+  const parts = [];
+  let current = '';
+  let depth = 0;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === '(') depth++;
+    else if (ch === ')' && depth > 0) depth--;
+    if (ch === delimiter && depth === 0) {
+      const trimmed = current.trim();
+      if (trimmed) parts.push(trimmed);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  const tail = current.trim();
+  if (tail) parts.push(tail);
+  return parts;
+};
+
+export const resolveVariantAttributes = (variant = {}) => {
+  const explicit = variant?.attributes;
+  if (explicit && typeof explicit === 'object' && !Array.isArray(explicit)) {
+    const clean = {};
+    for (const [k, v] of Object.entries(explicit)) {
+      const key = String(k ?? '').trim();
+      const val = String(v ?? '').trim();
+      if (key && val) clean[key] = val;
+    }
+    if (Object.keys(clean).length > 0) return clean;
+  }
+
+  const rawName = String(variant?.name ?? '').trim();
+  const rawValue = String(variant?.value ?? '').trim();
+  if (!rawValue) return {};
+
+  const valParts = rawValue.split(/\s+\/\s+/).map((p) => p.trim()).filter(Boolean);
+  if (valParts.length <= 1) {
+    return { [rawName || 'Option']: rawValue };
+  }
+
+  const nameParts = rawName ? splitOutsideParens(rawName, '/') : [];
+  if (nameParts.length === valParts.length) {
+    const out = {};
+    for (let i = 0; i < nameParts.length; i++) {
+      out[nameParts[i]] = valParts[i];
+    }
+    return out;
+  }
+
+  const out = {};
+  for (let i = 0; i < valParts.length; i++) {
+    const axisName = nameParts[i] || `Option ${i + 1}`;
+    out[axisName] = valParts[i];
+  }
+  return out;
+};
+
+const naturalMeasureRank = (raw) => {
+  const s = String(raw ?? '').trim().toLowerCase();
+  const sizeOrder = {
+    xxxs: 1, xxs: 2, xs: 3, s: 4, small: 4, m: 5, medium: 5, l: 6, large: 6,
+    xl: 7, xxl: 8, '2xl': 8, xxxl: 9, '3xl': 9, '4xl': 10, '5xl': 11,
+    'free size': 99, single: 1, 'single pack': 1, '1 unit': 1, piece: 1,
+    'family pack': 999, 'combo pack': 998,
+  };
+  if (Object.prototype.hasOwnProperty.call(sizeOrder, s)) return sizeOrder[s];
+
+  const parenMatch = s.match(/^([a-z0-9]+)\s*\(/);
+  if (parenMatch && Object.prototype.hasOwnProperty.call(sizeOrder, parenMatch[1])) {
+    return sizeOrder[parenMatch[1]];
+  }
+
+  const packMatch = s.match(/^(?:pack|box|set)\s*(?:of)?\s*(\d+(?:\.\d+)?)$/);
+  if (packMatch) return parseFloat(packMatch[1]);
+
+  const measureMatch = s.match(/^(\d+(?:\.\d+)?)\s*(mg|g|gm|gms|gram|grams|kg|kgs|ml|l|ltr|litre|litres|mb|gb|tb|inch|in|mm|cm|m|ft)$/);
+  if (measureMatch) {
+    const numVal = parseFloat(measureMatch[1]);
+    if (!Number.isFinite(numVal)) return null;
+    switch (measureMatch[2]) {
+      case 'mg': return numVal * 0.001;
+      case 'g': case 'gm': case 'gms': case 'gram': case 'grams': return numVal;
+      case 'kg': case 'kgs': return numVal * 1000;
+      case 'ml': return numVal;
+      case 'l': case 'ltr': case 'litre': case 'litres': return numVal * 1000;
+      case 'mb': return numVal;
+      case 'gb': return numVal * 1024;
+      case 'tb': return numVal * 1024 * 1024;
+      case 'mm': return numVal;
+      case 'cm': return numVal * 10;
+      case 'm': return numVal * 1000;
+      default: return numVal;
+    }
+  }
+
+  const ukMatch = s.match(/^uk\s*(\d+(?:\.\d+)?)$/);
+  if (ukMatch) return parseFloat(ukMatch[1]);
+
+  if (/^\d+(?:\.\d+)?$/.test(s)) return parseFloat(s);
+  return null;
+};
+
+const sortAxisValues = (values = []) => {
+  if (!Array.isArray(values) || values.length <= 1) return values;
+  const indexed = values.map((v, idx) => ({ v, idx, rank: naturalMeasureRank(v) }));
+  const rankedCount = indexed.filter((item) => item.rank !== null).length;
+  if (rankedCount < Math.ceil(values.length / 2)) return values;
+  return indexed
+    .sort((a, b) => {
+      if (a.rank !== null && b.rank !== null && a.rank !== b.rank) return a.rank - b.rank;
+      if (a.rank !== null && b.rank === null) return -1;
+      if (a.rank === null && b.rank !== null) return 1;
+      return a.idx - b.idx;
+    })
+    .map((item) => item.v);
+};
+
+export const buildVariantAxes = (variants = []) => {
+  if (!Array.isArray(variants) || variants.length === 0) return [];
+  const axisOrder = [];
+  const axisValuesMap = new Map();
+
+  for (const v of variants) {
+    if (String(v?.status || 'active').toLowerCase() === 'inactive') continue;
+    const attrs = resolveVariantAttributes(v);
+    for (const [k, val] of Object.entries(attrs)) {
+      if (!axisValuesMap.has(k)) {
+        axisOrder.push(k);
+        axisValuesMap.set(k, new Set());
+      }
+      axisValuesMap.get(k).add(val);
+    }
+  }
+
+  return axisOrder.map((name) => ({
+    name,
+    values: sortAxisValues(Array.from(axisValuesMap.get(name))),
+  }));
+};
+
 /**
  * Enterprise Validation & Sanitization helper for all product fields
  */
@@ -455,10 +597,11 @@ export const validateAndSanitizeProductPayload = async (raw, isUpdate = false, p
           ? round2Price(parsedVarCp)
           : null;
 
+        const resolvedAttrs = resolveVariantAttributes(v);
         return {
           id: v.id || `var-${Date.now()}-${idx}`,
-          name: v.name || '',
-          value: v.value || '',
+          name: v.name || Object.keys(resolvedAttrs).join('/'),
+          value: v.value || Object.values(resolvedAttrs).join(' / '),
           sku: vSku,
           image: v.image || null,
           mrp: vMrp,
@@ -467,7 +610,7 @@ export const validateAndSanitizeProductPayload = async (raw, isUpdate = false, p
           stock: Math.max(0, parseInt(v.stock, 10) || 0),
           barcode: v.barcode ? String(v.barcode).trim() : null,
           status: v.status || 'active',
-          attributes: v.attributes && typeof v.attributes === 'object' ? v.attributes : {},
+          attributes: resolvedAttrs,
         };
       });
     } else {
@@ -1880,10 +2023,18 @@ const attachActiveOfferToProductPlain = (plain, activeCampaigns = []) => {
   plain.discount_percent = getProductDiscountPercent(plain);
   plain.lowest_bulk_price = getLowestBulkTierPrice(plain);
   plain.dietary_type = extractDietaryType(plain);
+  if (Array.isArray(plain.variants)) {
+    plain.variants = plain.variants.map((v) => {
+      if (!v || typeof v !== 'object') return v;
+      const attrs = resolveVariantAttributes(v);
+      return Object.keys(attrs).length > 0 ? { ...v, attributes: attrs } : v;
+    });
+  }
   const activeVars = Array.isArray(plain.variants)
     ? plain.variants.filter((v) => String(v?.status || 'active').toLowerCase() !== 'inactive')
     : [];
   plain.variant_count = activeVars.length;
+  plain.variant_axes = buildVariantAxes(activeVars);
   if (activeVars.length > 0) {
     const prices = activeVars
       .map((v) => Number(v.offer_price ?? v.selling_price ?? v.sellingPrice ?? plain.effective_price))
@@ -2802,9 +2953,13 @@ export const getPublicProductById = async (id, query = {}) => {
 
   if (Array.isArray(plain.variants)) {
     plain.variants = plain.variants.map((v) => {
-      const { cost_price, costPrice, ...publicVariant } = v;
-      return publicVariant;
+      const { cost_price, costPrice, ...publicVariant } = v || {};
+      const attrs = resolveVariantAttributes(publicVariant);
+      return Object.keys(attrs).length > 0
+        ? { ...publicVariant, attributes: attrs }
+        : publicVariant;
     });
+    plain.variant_axes = buildVariantAxes(plain.variants);
   }
 
   sanitizePublicProductMedia(plain);

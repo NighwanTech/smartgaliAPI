@@ -149,6 +149,25 @@ export const deleteForEveryone = async (req, res, next) => {
   }
 };
 
+export const bulkDeleteChatMessages = async (req, res, next) => {
+  try {
+    const messageIds = req.body?.messageIds ?? req.body?.ids;
+    const scope = req.body?.scope === 'for_everyone' ? 'for_everyone' : 'for_me';
+    const result = await messageService.bulkDeleteMessages({
+      chatId: req.params.chatId,
+      messageIds,
+      userId: req.user.id,
+      scope,
+      ip: req.ip,
+      ua: req.get('user-agent'),
+    });
+    return successResponse(res, 200, 'Messages deleted successfully', result);
+  } catch (error) {
+    if (error.statusCode) return errorResponse(res, error.statusCode, error.message);
+    next(error);
+  }
+};
+
 export const setMessagePin = async (req, res, next) => {
   try {
     const { is_pinned } = req.body;

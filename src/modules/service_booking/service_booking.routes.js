@@ -1,6 +1,12 @@
 import express from 'express';
 import * as serviceBookingController from './service_booking.controller.js';
-import { authenticate, optionalAuthenticate, requireGlobalAdmin } from '../../middleware/auth.middleware.js';
+import {
+  authenticate,
+  optionalAuthenticate,
+  requireGlobalAdmin,
+  requireProviderOrAdmin,
+  requireAuthenticatedNonGuest,
+} from '../../middleware/auth.middleware.js';
 import { validateBody } from '../../middleware/validation.middleware.js';
 import {
   createBookingSchema,
@@ -33,13 +39,13 @@ router.post('/razorpay/webhook', serviceBookingController.handleRazorpayWebhook)
 // ── Resident Endpoints ────────────────────────────────────────────────────────
 
 router.get('/available-slots/:listingId', serviceBookingController.getAvailableSlotsForListing);
-router.post('/', authenticate, validateBody(createBookingSchema), serviceBookingController.createBooking);
-router.get('/my', authenticate, serviceBookingController.getMyResidentBookings);
+router.post('/', authenticate, requireAuthenticatedNonGuest, validateBody(createBookingSchema), serviceBookingController.createBooking);
+router.get('/my', authenticate, requireAuthenticatedNonGuest, serviceBookingController.getMyResidentBookings);
 
 // ── Provider Endpoints ────────────────────────────────────────────────────────
 
-router.get('/provider/requests', authenticate, serviceBookingController.getProviderRequests);
-router.get('/provider/bookings', authenticate, serviceBookingController.getProviderBookings);
+router.get('/provider/requests', authenticate, requireProviderOrAdmin, serviceBookingController.getProviderRequests);
+router.get('/provider/bookings', authenticate, requireProviderOrAdmin, serviceBookingController.getProviderBookings);
 
 // ── Admin Monitoring ─────────────────────────────────────────────────────────
 
@@ -47,24 +53,24 @@ router.get('/admin/all', authenticate, requireGlobalAdmin, serviceBookingControl
 
 // ── Booking Detail & Timeline ────────────────────────────────────────────────
 
-router.get('/:id', authenticate, serviceBookingController.getBookingById);
-router.get('/:id/timeline', authenticate, serviceBookingController.getBookingTimeline);
+router.get('/:id', authenticate, requireAuthenticatedNonGuest, serviceBookingController.getBookingById);
+router.get('/:id/timeline', authenticate, requireAuthenticatedNonGuest, serviceBookingController.getBookingTimeline);
 
 // ── Lifecycle State Machine Transitions ──────────────────────────────────────
 
-router.post('/:id/accept', authenticate, serviceBookingController.acceptBooking);
-router.post('/:id/reject', authenticate, validateBody(rejectBookingSchema), serviceBookingController.rejectBooking);
-router.post('/:id/schedule', authenticate, validateBody(scheduleBookingSchema), serviceBookingController.scheduleBooking);
-router.post('/:id/reschedule', authenticate, validateBody(scheduleBookingSchema), serviceBookingController.rescheduleBooking);
-router.post('/:id/on-the-way', authenticate, serviceBookingController.onTheWayBooking);
-router.post('/:id/start', authenticate, validateBody(startBookingSchema), serviceBookingController.startBooking);
-router.post('/:id/complete', authenticate, serviceBookingController.completeBooking);
-router.post('/:id/cancel', authenticate, validateBody(cancelBookingSchema), serviceBookingController.cancelBooking);
-router.put('/:id/transition', authenticate, validateBody(transitionBookingSchema), serviceBookingController.transitionBooking);
+router.post('/:id/accept', authenticate, requireAuthenticatedNonGuest, serviceBookingController.acceptBooking);
+router.post('/:id/reject', authenticate, requireProviderOrAdmin, validateBody(rejectBookingSchema), serviceBookingController.rejectBooking);
+router.post('/:id/schedule', authenticate, requireProviderOrAdmin, validateBody(scheduleBookingSchema), serviceBookingController.scheduleBooking);
+router.post('/:id/reschedule', authenticate, requireAuthenticatedNonGuest, validateBody(scheduleBookingSchema), serviceBookingController.rescheduleBooking);
+router.post('/:id/on-the-way', authenticate, requireProviderOrAdmin, serviceBookingController.onTheWayBooking);
+router.post('/:id/start', authenticate, requireProviderOrAdmin, validateBody(startBookingSchema), serviceBookingController.startBooking);
+router.post('/:id/complete', authenticate, requireProviderOrAdmin, serviceBookingController.completeBooking);
+router.post('/:id/cancel', authenticate, requireAuthenticatedNonGuest, validateBody(cancelBookingSchema), serviceBookingController.cancelBooking);
+router.put('/:id/transition', authenticate, requireAuthenticatedNonGuest, validateBody(transitionBookingSchema), serviceBookingController.transitionBooking);
 
 // ── Payment & Refund Endpoints ───────────────────────────────────────────────
-router.post('/:id/pay', authenticate, validateBody(payBookingSchema), serviceBookingController.payBooking);
-router.post('/:id/refund', authenticate, validateBody(refundBookingSchema), serviceBookingController.refundBookingPayment);
+router.post('/:id/pay', authenticate, requireAuthenticatedNonGuest, validateBody(payBookingSchema), serviceBookingController.payBooking);
+router.post('/:id/refund', authenticate, requireAuthenticatedNonGuest, validateBody(refundBookingSchema), serviceBookingController.refundBookingPayment);
 
 router.delete('/:id', authenticate, requireGlobalAdmin, serviceBookingController.deleteBooking);
 

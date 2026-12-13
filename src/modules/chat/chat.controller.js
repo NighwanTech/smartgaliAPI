@@ -145,7 +145,8 @@ export const uploadAttachment = async (req, res, next) => {
     }
     // ── END PATH CHECK ────────────────────────────────────────────────────────
 
-    const result = chatService.saveUploadedAttachment(req.file);
+    const clientDurationMs = req.body?.duration_ms ?? req.body?.durationMs ?? null;
+    const result = chatService.saveUploadedAttachment(req.file, clientDurationMs);
     
     // Dispatch background worker for metadata extraction / thumbnails
     const { dispatchMediaJob } = await import('../../workers/media_processor.worker.js');
@@ -233,6 +234,49 @@ export const deleteChat = async (req, res, next) => {
   }
 };
 
+export const clearChatForMe = async (req, res, next) => {
+  try {
+    const result = await chatService.clearChatForUser({
+      chatId: req.params.chatId,
+      userId: req.user.id,
+    });
+    return successResponse(res, 200, 'Chat history cleared', result);
+  } catch (error) {
+    if (error.statusCode) return errorResponse(res, error.statusCode, error.message);
+    next(error);
+  }
+};
+
+export const deleteChatForMe = async (req, res, next) => {
+  try {
+    const result = await chatService.deleteChatsForUser({
+      chatIds: [req.params.chatId],
+      userId: req.user.id,
+    });
+    return successResponse(res, 200, 'Chat deleted for you', result);
+  } catch (error) {
+    if (error.statusCode) return errorResponse(res, error.statusCode, error.message);
+    next(error);
+  }
+};
+
+export const bulkDeleteChatsForMe = async (req, res, next) => {
+  try {
+    const ids = req.body?.chatIds ?? req.body?.ids;
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return errorResponse(res, 400, 'Provide an array of chatIds');
+    }
+    const result = await chatService.deleteChatsForUser({
+      chatIds: ids,
+      userId: req.user.id,
+    });
+    return successResponse(res, 200, 'Chats deleted for you', result);
+  } catch (error) {
+    if (error.statusCode) return errorResponse(res, error.statusCode, error.message);
+    next(error);
+  }
+};
+
 export const bulkDeleteChats = async (req, res, next) => {
   try {
     const { ids, deletedRemarks, updated_by } = req.body;
@@ -283,6 +327,13 @@ export const previewAttachment = async (req, res, next) => {
 
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Authorization');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Accept-Ranges', 'bytes');
+    if (path.extname(safePath).toLowerCase() === '.m4a') {
+      res.setHeader('Content-Type', 'audio/mp4');
+    }
     res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(originalName)}"`);
     return res.sendFile(safePath);
   } catch (error) {

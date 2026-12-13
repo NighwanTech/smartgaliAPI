@@ -16,7 +16,10 @@ import { checkIdempotencyKey, storeIdempotencyKey } from '../../config/redis.js'
 import { auditMessageEdit, auditMessageDelete, auditMessageForward } from '../modules/../audit_log/audit_log.service.js';
 import { logger } from '../../utils/logger.js';
 import { normalizeMediaUrl, normalizeMediaPayload } from '../../utils/mediaUrl.js';
+import { extractAudioDurationMs } from '../chat/chat.service.js';
 import { getIO, isUserOnlineLocal } from '../../socket.js';
+import path from 'path';
+import env from '../../config/env.js';
 import * as outboxService from '../outbox/outbox.service.js';
 import { publishOutboxEvent } from '../outbox/outbox.publisher.js';
 import {
@@ -51,6 +54,42 @@ const emitChatEvent = (chatId, event, payload) => {
   } catch (error) {
     logger.warn('MESSAGE', 'socket_event_skipped', { chatId, event, error: error.message });
   }
+};
+
+const _audioDurationCache = new Map();
+
+const backfillAudioDurationMetadata = (plain) => {
+  if (!plain || plain.message_type !== 'audio' || !plain.media_url) return plain;
+  let meta = plain.media_metadata;
+  if (typeof meta === 'string') {
+    try {
+      meta = JSON.parse(meta);
+    } catch {
+      meta = null;
+    }
+  }
+  if (meta && typeof meta === 'object' && (meta.duration_ms || meta.duration)) {
+    return plain;
+  }
+  try {
+    const fileName = path.basename(String(plain.media_url).split('?')[0]);
+    if (!fileName) return plain;
+    let durationMs = _audioDurationCache.get(fileName);
+    if (durationMs === undefined) {
+      const diskPath = path.join(env.uploadsPath, fileName);
+      durationMs = extractAudioDurationMs(diskPath, meta?.mime_type || 'audio/mp4');
+      if (_audioDurationCache.size > 500) _audioDurationCache.clear();
+      _audioDurationCache.set(fileName, durationMs);
+    }
+    if (durationMs && durationMs > 0) {
+      plain.media_metadata = {
+        ...(meta && typeof meta === 'object' ? meta : {}),
+        duration_ms: durationMs,
+        duration: Number((durationMs / 1000).toFixed(2)),
+      };
+    }
+  } catch (_) {}
+  return plain;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -117,7 +156,7 @@ const hydrateMessages = async (messages, requestingUserId) => {
         plain.delivered_at = myReceipt?.delivered_at || null;
       }
 
-      return plain;
+      return backfillAudioDurationMetadata(plain);
     });
 };
 
@@ -197,6 +236,28 @@ export const sendMessage = async (messageData) => {
       idempotency_key: idempotency_key || null,
       created_by:      created_by ?? sender_id,
     }, { transaction: t });
+
+    // Step 1b: For 1:1 chats, if either participant had deleted the chat for
+    // themselves, reactivate their participation row inside real DB TXs so
+    // incoming messages surface cleanly without restoring old deleted-for-me history.
+    if (t?.id) {
+      const chatRow = await Chat.findByPk(chat_id, {
+        attributes: ['id', 'chat_type'],
+        transaction: t,
+      });
+      if (chatRow?.chat_type === 'one_to_one') {
+        await ChatParticipant.update(
+          {
+            is_deleted: false,
+            is_active: true,
+            deletedRemarks: null,
+            updated_by: sender_id,
+            updatedAt: new Date(),
+          },
+          { where: { chat_id, is_deleted: true }, transaction: t },
+        );
+      }
+    }
 
     // Step 2: Update Chat last_message cache
     await Chat.update(
@@ -453,6 +514,7 @@ export const markAllRead = async ({ chatId, userId }) => {
     attributes: ['id'],
   });
 
+  let updatedReceiptCount = 0;
   await sequelize.transaction(async (t) => {
     // Reset participant badge
     await participant.update(
@@ -460,7 +522,7 @@ export const markAllRead = async ({ chatId, userId }) => {
       { transaction: t }
     );
     // Update all receipts for this user in this chat
-    await MessageReceipt.update(
+    const [affected] = await MessageReceipt.update(
       {
         delivered_at: sequelize.literal('COALESCE(delivered_at, NOW())'),
         read_at:      new Date(),
@@ -478,19 +540,22 @@ export const markAllRead = async ({ chatId, userId }) => {
         transaction: t,
       }
     );
+    updatedReceiptCount = Number(affected) || 0;
   });
 
-  try {
-    const io = getIO();
-    if (io) {
-      io.to(`chat:${chatId}`).emit('message:read', {
-        chatId: Number(chatId),
-        userId: Number(userId),
-        readAt: new Date(),
-      });
+  if (updatedReceiptCount > 0) {
+    try {
+      const io = getIO();
+      if (io) {
+        io.to(`chat:${chatId}`).emit('message:read', {
+          chatId: Number(chatId),
+          userId: Number(userId),
+          readAt: new Date(),
+        });
+      }
+    } catch (err) {
+      logger.warn('MESSAGE', 'mark_all_read_emit_failed', { chatId, error: err.message });
     }
-  } catch (err) {
-    logger.warn('MESSAGE', 'mark_all_read_emit_failed', { chatId, error: err.message });
   }
 
   return { success: true };
@@ -641,6 +706,89 @@ export const deleteForEveryone = async ({ messageId, userId, ip, ua }) => {
     logger.warn('MESSAGE', 'socket_event_skipped', { chatId: msg.chat_id, event: 'message:deleted', error: error.message });
   }
   return { success: true };
+};
+
+export const bulkDeleteMessages = async ({
+  chatId,
+  messageIds,
+  userId,
+  scope = 'for_me',
+  ip,
+  ua,
+}) => {
+  const numericChatId = Number(chatId);
+  const cleanIds = [...new Set(
+    (Array.isArray(messageIds) ? messageIds : [])
+      .map((id) => Number(id))
+      .filter((id) => Number.isFinite(id) && id > 0),
+  )];
+  if (cleanIds.length === 0) {
+    throw Object.assign(new Error('Provide at least one messageId'), { statusCode: 400 });
+  }
+
+  const msgs = await Message.findAll({
+    where: { id: cleanIds, chat_id: numericChatId, is_deleted: false },
+    attributes: ['id', 'sender_id', 'created_at', 'chat_id'],
+  });
+  if (msgs.length === 0) {
+    return { deletedIds: [], count: 0, scope };
+  }
+
+  if (scope === 'for_everyone') {
+    for (const msg of msgs) {
+      if (String(msg.sender_id) !== String(userId)) {
+        throw Object.assign(
+          new Error('You can only unsend your own messages for everyone'),
+          { statusCode: 403 },
+        );
+      }
+      const createdAtMs = new Date(msg.created_at).getTime();
+      if (!Number.isFinite(createdAtMs) || (Date.now() - createdAtMs) > DELETE_WINDOW_MS) {
+        const hours = Math.floor(DELETE_WINDOW_MS / 3600000);
+        throw Object.assign(
+          new Error(`Messages can only be deleted for everyone within ${hours} hour(s) of sending`),
+          { statusCode: 403 },
+        );
+      }
+    }
+    const deletedIds = [];
+    for (const msg of msgs) {
+      await deleteForEveryone({ messageId: msg.id, userId, ip, ua });
+      deletedIds.push(Number(msg.id));
+    }
+    return { deletedIds, count: deletedIds.length, scope: 'for_everyone' };
+  }
+
+  const deletedIds = msgs.map((m) => Number(m.id));
+  await MessageDeletion.bulkCreate(
+    deletedIds.map((messageId) => ({
+      message_id: messageId,
+      user_id: userId,
+      deleted_at: new Date(),
+    })),
+    { ignoreDuplicates: true },
+  );
+
+  auditMessageDelete({
+    actorId: userId,
+    targetId: deletedIds[0],
+    chatId: numericChatId,
+    after: { scope: 'for_me', count: deletedIds.length, messageIds: deletedIds },
+    ip,
+    ua,
+  });
+
+  try {
+    getIO().to(`user:${userId}`).emit('message:deleted', {
+      messageIds: deletedIds,
+      chatId: numericChatId,
+      scope: 'for_me',
+    });
+  } catch (error) {
+    logger.warn('MESSAGE', 'socket_event_skipped', { chatId: numericChatId, event: 'message:deleted', error: error.message });
+  }
+
+  return { deletedIds, count: deletedIds.length, scope: 'for_me' };
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

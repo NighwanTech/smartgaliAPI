@@ -38,6 +38,7 @@ export const getAllReviews = async (req, res, next) => {
       page: Number(req.query.page) || 1,
       limit: Number(req.query.limit) || 50,
       rows: rows,
+      ...(result.summary ? { summary: result.summary } : {}),
     });
   } catch (error) {
     next(error);

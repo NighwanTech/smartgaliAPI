@@ -306,12 +306,12 @@ const loadUserContext = async (userId, tokenUser) => {
     avatarUrl: userRow?.profile?.avatarUrl || null,
     locationName: userRow?.profile?.locationName || null,
     primaryRole,
-    isBusinessOwner: Boolean(bizRow) || primaryRole === 'business',
-    isServiceProvider: Boolean(provRow) || primaryRole === 'provider',
+    isBusinessOwner: primaryRole === 'business',
+    isServiceProvider: primaryRole === 'provider',
     isSocietyAdmin: primaryRole === 'society_admin',
     isGlobalAdmin,
-    businessSummary,
-    providerSummary,
+    businessSummary: primaryRole === 'business' ? businessSummary : null,
+    providerSummary: primaryRole === 'provider' ? providerSummary : null,
   };
 };
 

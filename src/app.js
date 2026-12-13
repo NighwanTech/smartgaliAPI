@@ -135,6 +135,13 @@ app.use('/uploads', express.static(env.uploadsPath, {
   maxAge: env.isProduction ? '1d' : 0,
   setHeaders: (res, filePath) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Accept-Ranges', 'bytes');
+    const ext = path.extname(filePath).toLowerCase();
+    if (ext === '.m4a') {
+      res.setHeader('Content-Type', 'audio/mp4');
+    } else if (ext === '.webm') {
+      res.setHeader('Content-Type', 'audio/webm');
+    }
     const origin = res.req?.headers?.origin;
     if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
@@ -143,7 +150,8 @@ app.use('/uploads', express.static(env.uploadsPath, {
       res.setHeader('Access-Control-Allow-Origin', '*');
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', '*');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Authorization');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Content-Disposition', `inline; filename="${path.basename(filePath)}"`);
   },
@@ -152,6 +160,12 @@ app.use('/uploads', express.static(env.uploadsPath, {
 // In local dev mode, seamlessly proxy missing public /uploads/* files from canonical live media origin
 if (!env.isProduction) {
   app.use('/uploads', async (req, res, next) => {
+    if (req.method === 'OPTIONS') {
+      res.setHeader('Access-Control-Allow-Origin', req.headers?.origin || '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Authorization');
+      return res.status(204).end();
+    }
     if (req.method !== 'GET' && req.method !== 'HEAD') return next();
     const cleanRel = (req.path || '').replace(/^\/+/, '');
     if (!cleanRel || cleanRel.includes('..') || cleanRel.startsWith('business-documents/') || cleanRel.startsWith('provider-documents/')) {
@@ -163,23 +177,36 @@ if (!env.isProduction) {
         return res.status(404).json({ success: false, message: 'Media file not found' });
       }
       const remoteUrl = `${origin}/uploads/${cleanRel}`;
-      const upstream = await fetch(remoteUrl, { method: req.method });
-      if (!upstream.ok) {
+      const fetchHeaders = {};
+      if (req.headers?.range) {
+        fetchHeaders.range = req.headers.range;
+      }
+      const upstream = await fetch(remoteUrl, {
+        method: req.method,
+        headers: fetchHeaders,
+      });
+      if (!upstream.ok && upstream.status !== 206) {
         return res.status(404).json({ success: false, message: 'Media file not found' });
       }
       const reqOrigin = req.headers?.origin;
       res.setHeader('Access-Control-Allow-Origin', reqOrigin || '*');
       if (reqOrigin) res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Authorization');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
       const contentType = upstream.headers.get('content-type');
       if (contentType) res.setHeader('Content-Type', contentType);
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      const contentLength = upstream.headers.get('content-length');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
       if (req.method === 'HEAD') {
-        const len = upstream.headers.get('content-length');
-        if (len) res.setHeader('Content-Length', len);
-        return res.status(200).end();
+        return res.status(upstream.status === 206 ? 206 : 200).end();
       }
       const buf = Buffer.from(await upstream.arrayBuffer());
-      return res.status(200).send(buf);
+      return res.status(upstream.status === 206 ? 206 : 200).send(buf);
     } catch (_) {
       return res.status(404).json({ success: false, message: 'Media file not found' });
     }

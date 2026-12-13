@@ -14,6 +14,8 @@ import KycDocumentType from '../service_category/kyc_document_type.model.js';
 import CategoryDocumentRequirement from '../service_category/category_document_requirement.model.js';
 import ServiceListing from '../service_listing/service_listing.model.js';
 import ServiceBooking from '../service_booking/service_booking.model.js';
+import ServiceBookingTimeline from '../service_booking/service_booking_timeline.model.js';
+import { getLiveBookingGovernance } from '../service_config/service_booking_governance.service.js';
 import { emitNotification } from '../notification/notification.service.js';
 import { audit } from '../audit_log/audit_log.service.js';
 import { getImageUrl } from '../../utils/fileUpload.js';
@@ -244,6 +246,19 @@ const validateTaxAndBankFields = (fields) => {
   }
 };
 
+export const providerBaseInclude = [
+  {
+    model: User,
+    as: 'user',
+    attributes: ['userId', 'userName', 'email', 'phone', 'user_role', 'status'],
+  },
+  {
+    model: ServiceCategory,
+    as: 'category',
+    attributes: ['serviceCategoryId', 'serviceCategoryName', 'serviceCategoryImage', 'kyc_configured'],
+  },
+];
+
 export const providerDefaultInclude = [
   {
     model: User,
@@ -264,11 +279,50 @@ export const providerDefaultInclude = [
   },
 ];
 
+const attachUserProfiles = async (rows) => {
+  const list = Array.isArray(rows) ? rows : [rows].filter(Boolean);
+  const userIds = Array.from(
+    new Set(list.map((r) => r?.user?.userId || r?.user_id).filter(Boolean))
+  );
+  if (userIds.length === 0) return;
+
+  const profiles = await UserProfile.findAll({
+    where: { user_id: { [Op.in]: userIds }, is_deleted: false },
+    attributes: ['userProfileId', 'user_id', 'fullName', 'avatarUrl', 'bio', 'locationName', 'isProfileComplete'],
+    order: [['isProfileComplete', 'DESC'], ['userProfileId', 'ASC']],
+  });
+
+  const profileByUserId = new Map();
+  for (const p of profiles) {
+    const uid = Number(p.user_id);
+    if (!profileByUserId.has(uid)) {
+      profileByUserId.set(uid, p);
+    }
+  }
+
+  for (const row of list) {
+    if (row?.user) {
+      const uid = Number(row.user.userId ?? row.user_id);
+      row.user.setDataValue('profile', profileByUserId.get(uid) || null);
+    }
+  }
+};
+
+const dedupeRowsById = (rows) => {
+  const seen = new Set();
+  return rows.filter((r) => {
+    const key = Number(r?.id);
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+};
+
 export const getOrCreateProviderProfile = async (userId) => {
   await ensureProviderKycSchemaReady();
   let profile = await ServiceProviderProfile.findOne({
     where: { user_id: userId, is_deleted: false },
-    include: providerDefaultInclude,
+    include: providerBaseInclude,
   });
 
   if (!profile) {
@@ -324,10 +378,11 @@ export const getOrCreateProviderProfile = async (userId) => {
 
     profile = await ServiceProviderProfile.findOne({
       where: { id: profile.id },
-      include: providerDefaultInclude,
+      include: providerBaseInclude,
     });
   }
 
+  await attachUserProfiles(profile);
   return profile;
 };
 
@@ -581,7 +636,7 @@ export const updateMyServiceArea = async (userId, areaData = {}) => {
 
   const rawRadius = areaData.resolved_radius_km ?? areaData.custom_radius_km ?? areaData.radiusKm ?? areaData.radius_km ?? existingArea.radiusKm ?? 10;
   const parsedRadius = Number(rawRadius);
-  const effectiveRadius = Number.isFinite(parsedRadius) && parsedRadius >= 0.5 && parsedRadius <= 150 ? parsedRadius : 10;
+  const effectiveRadius = Number.isFinite(parsedRadius) && parsedRadius >= 0.5 ? parsedRadius : 10;
 
   const incomingAreas = Array.isArray(areaData.coverageAreas)
     ? areaData.coverageAreas
@@ -613,7 +668,7 @@ export const updateMyServiceArea = async (userId, areaData = {}) => {
       pincode_id: a.pincode_id ?? areaLoc.pincode_id ?? null,
       origin_latitude: a.origin_latitude ?? areaLoc.latitude ?? null,
       origin_longitude: a.origin_longitude ?? areaLoc.longitude ?? null,
-      resolved_radius_km: (Number.isFinite(aRadiusParsed) && aRadiusParsed >= 0.5 && aRadiusParsed <= 150) ? aRadiusParsed : effectiveRadius,
+      resolved_radius_km: (Number.isFinite(aRadiusParsed) && aRadiusParsed >= 0.5) ? aRadiusParsed : effectiveRadius,
     });
   }
 
@@ -665,6 +720,68 @@ export const updateMyAvailability = async (userId, availabilityData) => {
   return profile.availability;
 };
 
+const roundCurrency = (val) => {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 0;
+  return Math.round((num + Number.EPSILON) * 100) / 100;
+};
+
+const toIstIsoString = (raw) => {
+  if (!raw) return null;
+  if (raw instanceof Date) {
+    if (Number.isNaN(raw.getTime())) return null;
+    const istMs = raw.getTime() + 5.5 * 3600 * 1000;
+    const d = new Date(istMs);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}+05:30`;
+  }
+  const s = String(raw).trim();
+  if (!s) return null;
+  // MySQL dateStrings format: "YYYY-MM-DD HH:mm:ss" stored in +05:30
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s)) {
+    return `${s.replace(' ', 'T')}+05:30`;
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    return `${s}T00:00:00+05:30`;
+  }
+  const parsed = new Date(s);
+  if (Number.isNaN(parsed.getTime())) return s;
+  return toIstIsoString(parsed);
+};
+
+const parseIstDateParts = (raw) => {
+  const iso = toIstIsoString(raw);
+  if (!iso) return null;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const ist = new Date(parsed.getTime() + 5.5 * 3600 * 1000);
+  return {
+    epochMs: parsed.getTime(),
+    year: ist.getUTCFullYear(),
+    month: ist.getUTCMonth() + 1,
+    day: ist.getUTCDate(),
+    hour: ist.getUTCHours(),
+    weekday: ist.getUTCDay() === 0 ? 7 : ist.getUTCDay(), // 1=Mon .. 7=Sun
+  };
+};
+
+const resolveProviderPayoutAccountLabel = (profile, paymentMode) => {
+  const acctNo = String(profile?.bank_account_number || '').trim();
+  const bankName = String(profile?.bank_name || '').trim();
+  const upi = String(profile?.upi_id || '').trim();
+  if (acctNo.length >= 4) {
+    const last4 = acctNo.slice(-4);
+    return `${bankName || 'Verified Bank'} ••••${last4}`;
+  }
+  if (upi) {
+    return `UPI • ${upi}`;
+  }
+  if (String(paymentMode || '').toLowerCase() === 'cod') {
+    return 'Cash Collected at Doorstep';
+  }
+  return 'Bank / UPI Payout Pending Setup';
+};
+
 export const getMyOverviewStats = async (userId) => {
   const profile = await getOrCreateProviderProfile(userId);
 
@@ -674,13 +791,17 @@ export const getMyOverviewStats = async (userId) => {
 
   const bookings = await ServiceBooking.findAll({
     where: { provider_id: profile.id, is_deleted: false },
-    attributes: ['id', 'status', 'amount'],
+    attributes: ['id', 'status', 'amount', 'price_snapshot'],
   });
+
+  const governance = await getLiveBookingGovernance().catch(() => ({ platform_commission_percent: 10.0 }));
+  const fallbackCommRate = Number(governance?.platform_commission_percent ?? 10.0) / 100;
 
   let pendingBookings = 0;
   let upcomingBookings = 0;
   let completedBookings = 0;
   let earnings = 0.0;
+  let netEarnings = 0.0;
 
   for (const b of bookings) {
     const s = String(b.status || '').toLowerCase();
@@ -690,7 +811,13 @@ export const getMyOverviewStats = async (userId) => {
       upcomingBookings++;
     } else if (s === 'completed') {
       completedBookings++;
-      earnings += (Number(b.amount) || 0.0);
+      const gross = Number(b.amount) || 0.0;
+      const snap = b.price_snapshot;
+      const net = snap?.provider_earnings != null
+        ? Number(snap.provider_earnings)
+        : roundCurrency(Math.max(0, gross - gross * fallbackCommRate));
+      earnings += gross;
+      netEarnings += net;
     }
   }
 
@@ -700,24 +827,426 @@ export const getMyOverviewStats = async (userId) => {
     upcomingBookings,
     completedBookings,
     rating: Number(profile.rating || 0.0),
-    earnings: Math.round(earnings * 100) / 100,
+    earnings: roundCurrency(earnings),
+    netEarnings: roundCurrency(netEarnings),
   };
 };
 
-export const getMyEarnings = async (userId) => {
+export const getMyEarnings = async (userId, query = {}) => {
   const profile = await getOrCreateProviderProfile(userId);
-  const completedBookings = await ServiceBooking.findAll({
-    where: { provider_id: profile.id, status: 'completed', is_deleted: false },
-    attributes: ['id', 'booking_reference', 'amount', 'scheduled_at', 'completed_at', 'price_snapshot'],
-    order: [['completed_at', 'DESC']],
+  const governance = await getLiveBookingGovernance().catch(() => ({ platform_commission_percent: 10.0 }));
+  const fallbackCommissionPercent = Number(governance?.platform_commission_percent ?? 10.0);
+
+  const allBookings = await ServiceBooking.findAll({
+    where: { provider_id: profile.id, is_deleted: false },
+    include: [
+      {
+        model: ServiceListing,
+        as: 'listing',
+        attributes: ['id', 'title', 'price', 'duration', 'category_id'],
+        include: [
+          {
+            model: ServiceCategory,
+            as: 'category',
+            attributes: ['serviceCategoryId', 'serviceCategoryName'],
+          },
+        ],
+      },
+      {
+        model: User,
+        as: 'user',
+        attributes: ['userId', 'userName', 'phone', 'email'],
+      },
+      {
+        model: ServiceBookingTimeline,
+        as: 'timelines',
+        attributes: ['id', 'status', 'actor_role', 'notes', 'created_at'],
+      },
+    ],
+    order: [['completed_at', 'DESC'], ['created_at', 'DESC'], ['id', 'DESC']],
   });
 
-  const totalEarnings = completedBookings.reduce((sum, b) => sum + (Number(b.amount) || 0), 0);
+  const nowParts = parseIstDateParts(new Date());
+  const startOfTodayMs = Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day, 0, 0, 0) - 5.5 * 3600 * 1000;
+  const endOfTodayMs = startOfTodayMs + 24 * 3600 * 1000;
+  const startOfWeekMs = startOfTodayMs - (nowParts.weekday - 1) * 24 * 3600 * 1000;
+  const endOfWeekMs = startOfWeekMs + 7 * 24 * 3600 * 1000;
+  const startOfMonthMs = Date.UTC(nowParts.year, nowParts.month - 1, 1, 0, 0, 0) - 5.5 * 3600 * 1000;
+  const endOfMonthMs = Date.UTC(nowParts.year, nowParts.month, 1, 0, 0, 0) - 5.5 * 3600 * 1000;
+  const startOfYearMs = Date.UTC(nowParts.year, 0, 1, 0, 0, 0) - 5.5 * 3600 * 1000;
+  const endOfYearMs = Date.UTC(nowParts.year + 1, 0, 1, 0, 0, 0) - 5.5 * 3600 * 1000;
+
+  const isInPeriod = (parts, periodKey) => {
+    if (!parts) return periodKey === 'all';
+    switch (periodKey) {
+      case 'today':
+      case 'day':
+        return parts.epochMs >= startOfTodayMs && parts.epochMs < endOfTodayMs;
+      case 'week':
+        return parts.epochMs >= startOfWeekMs && parts.epochMs < endOfWeekMs;
+      case 'month':
+        return parts.epochMs >= startOfMonthMs && parts.epochMs < endOfMonthMs;
+      case 'year':
+        return parts.epochMs >= startOfYearMs && parts.epochMs < endOfYearMs;
+      case 'all':
+      default:
+        return true;
+    }
+  };
+
+  const enrichedTransactions = [];
+  const bookingRecordsWithPeriodParts = [];
+
+  for (const b of allBookings) {
+    const statusNorm = String(b.status || '').toLowerCase().trim();
+    const isCompleted = statusNorm === 'completed';
+    const activityRawDate = isCompleted
+      ? (b.completed_at || b.paid_at || b.updatedAt || b.scheduled_at || b.created_at)
+      : (b.scheduled_at || b.created_at);
+    const activityParts = parseIstDateParts(activityRawDate);
+
+    bookingRecordsWithPeriodParts.push({ booking: b, statusNorm, parts: activityParts });
+
+    if (!isCompleted) continue;
+
+    const snap = b.price_snapshot && typeof b.price_snapshot === 'object' ? b.price_snapshot : null;
+    const grossAmount = roundCurrency(
+      b.amount != null ? Number(b.amount) : (snap?.customer_payable ?? snap?.final_amount_charged ?? 0)
+    );
+    const subtotalAmount = roundCurrency(
+      snap?.subtotal != null ? Number(snap.subtotal) : grossAmount
+    );
+    const baseServiceAmount = roundCurrency(
+      snap?.base_service_amount != null ? Number(snap.base_service_amount) : subtotalAmount
+    );
+    const effectiveServiceAmount = roundCurrency(
+      snap?.effective_service_amount != null ? Number(snap.effective_service_amount) : baseServiceAmount
+    );
+    const addonsAmount = roundCurrency(snap?.addons_amount ?? 0);
+    const materialCharge = roundCurrency(snap?.material_charge ?? 0);
+    const platformFee = roundCurrency(snap?.platform_fee ?? 0);
+    const taxRatePercent = roundCurrency(snap?.tax_rate_percent ?? 0);
+    const taxAmount = roundCurrency(snap?.tax_amount ?? snap?.gst_amount ?? 0);
+    const discountAmount = roundCurrency(snap?.discount_amount ?? 0);
+    const deductionsAmount = roundCurrency(snap?.applicable_deductions ?? 0);
+
+    const commissionAmount = roundCurrency(
+      snap?.platform_commission != null
+        ? Number(snap.platform_commission)
+        : subtotalAmount * (fallbackCommissionPercent / 100)
+    );
+
+    const paymentMode = String(b.payment_mode || 'cod').toLowerCase().trim();
+    const paymentStatus = String(b.payment_status || 'pending').toLowerCase().trim();
+    const isRefunded = paymentStatus === 'refunded';
+
+    const rawNetPayout = snap?.provider_earnings != null
+      ? Number(snap.provider_earnings)
+      : Math.max(0, subtotalAmount - commissionAmount - deductionsAmount);
+    const netPayout = isRefunded ? 0.0 : roundCurrency(rawNetPayout);
+
+    let txStatus = 'settled';
+    let settlementLabel = 'Cash Collected (COD)';
+    if (isRefunded) {
+      txStatus = 'refunded';
+      settlementLabel = 'Refunded';
+    } else if (paymentStatus === 'paid' || paymentMode === 'razorpay' || paymentMode === 'online' || paymentMode === 'upi' || paymentMode === 'card') {
+      if (paymentStatus === 'paid') {
+        txStatus = 'settled';
+        settlementLabel = 'Paid Online (Razorpay)';
+      } else {
+        txStatus = 'pending';
+        settlementLabel = 'Pending Online Settlement';
+      }
+    }
+
+    const txnDateIso = toIstIsoString(b.completed_at || b.paid_at || b.updatedAt || b.scheduled_at || b.created_at);
+    const sortedTimelines = Array.isArray(b.timelines)
+      ? [...b.timelines]
+          .sort((a, c) => new Date(toIstIsoString(a.created_at) || 0) - new Date(toIstIsoString(c.created_at) || 0))
+          .map((t) => ({
+            id: Number(t.id),
+            status: t.status,
+            actor_role: t.actor_role || null,
+            notes: t.notes || null,
+            created_at: toIstIsoString(t.created_at),
+          }))
+      : [];
+
+    const addonsList = Array.isArray(snap?.selected_addons)
+      ? snap.selected_addons
+      : (Array.isArray(snap?.selected_addon_names)
+          ? snap.selected_addon_names.map((name) => ({ name: String(name), price: null }))
+          : []);
+
+    enrichedTransactions.push({
+      id: `TXN-${b.id}`,
+      booking_id: Number(b.id),
+      booking_reference: b.booking_reference || `SG-SRV-${String(b.id).padStart(4, '0')}`,
+      service_title: b.listing?.title || snap?.title || 'Service Job',
+      category_name: b.listing?.category?.serviceCategoryName || null,
+      customer_name: b.user?.userName || 'Verified Resident',
+      customer_phone: b.user?.phone || null,
+      customer_email: b.user?.email || null,
+      service_address: b.service_address || snap?.coverage_snapshot?.service_address || null,
+      time_slot: b.time_slot || null,
+      notes: b.notes || null,
+      scheduled_at: toIstIsoString(b.scheduled_at),
+      started_at: toIstIsoString(b.started_at),
+      completed_at: toIstIsoString(b.completed_at),
+      created_at: toIstIsoString(b.created_at),
+      paid_at: toIstIsoString(b.paid_at),
+      date: txnDateIso,
+      gross_amount: grossAmount,
+      amount: grossAmount,
+      subtotal_amount: subtotalAmount,
+      base_service_amount: baseServiceAmount,
+      effective_service_amount: effectiveServiceAmount,
+      package_name: snap?.selected_package_name || snap?.selected_package?.name || null,
+      package_price: snap?.selected_package_price ?? snap?.selected_package?.price ?? null,
+      addons: addonsList,
+      addons_amount: addonsAmount,
+      material_charge: materialCharge,
+      platform_fee: platformFee,
+      tax_rate_percent: taxRatePercent,
+      tax_amount: taxAmount,
+      discount_amount: discountAmount,
+      commission_amount: commissionAmount,
+      deductions_amount: deductionsAmount,
+      net_payout: netPayout,
+      payment_mode: paymentMode,
+      payment_status: paymentStatus,
+      razorpay_order_id: b.razorpay_order_id || null,
+      razorpay_payment_id: b.razorpay_payment_id || null,
+      refund_status: b.refund_status || null,
+      refund_amount: b.refund_amount != null ? roundCurrency(b.refund_amount) : 0,
+      status: txStatus,
+      settlement_label: settlementLabel,
+      payout_account: resolveProviderPayoutAccountLabel(profile, paymentMode),
+      doorstep_pin_verified: Boolean(b.doorstep_pin_verified),
+      duration_label: snap?.duration_label || b.listing?.duration || null,
+      distance_km: snap?.distance_km ?? snap?.coverage_snapshot?.distance_km ?? null,
+      timelines: sortedTimelines,
+      price_snapshot: snap,
+      _parts: activityParts,
+    });
+  }
+
+  enrichedTransactions.sort((a, b) => {
+    const ta = a._parts?.epochMs ?? 0;
+    const tb = b._parts?.epochMs ?? 0;
+    if (tb !== ta) return tb - ta;
+    return b.booking_id - a.booking_id;
+  });
+
+  const buildPeriodSummary = (periodKey) => {
+    const periodTxns = enrichedTransactions.filter((tx) => isInPeriod(tx._parts, periodKey));
+    const periodBookings = bookingRecordsWithPeriodParts.filter((row) => isInPeriod(row.parts, periodKey));
+
+    let completedBookings = 0;
+    let activeBookings = 0;
+    let pendingBookings = 0;
+    let cancelledBookings = 0;
+
+    for (const row of periodBookings) {
+      const s = row.statusNorm;
+      if (s === 'completed') {
+        completedBookings++;
+      } else if (['confirmed', 'accepted', 'scheduled', 'on_the_way', 'started', 'in_progress'].includes(s)) {
+        activeBookings++;
+      } else if (['pending', 'requested', 'reschedule_requested'].includes(s)) {
+        pendingBookings++;
+      } else if (['cancelled', 'rejected', 'declined'].includes(s)) {
+        cancelledBookings++;
+      }
+    }
+
+    const netEarnings = roundCurrency(periodTxns.reduce((sum, tx) => sum + tx.net_payout, 0));
+    const grossAmount = roundCurrency(periodTxns.reduce((sum, tx) => sum + tx.gross_amount, 0));
+    const subtotalAmount = roundCurrency(periodTxns.reduce((sum, tx) => sum + tx.subtotal_amount, 0));
+    const commissionAmount = roundCurrency(periodTxns.reduce((sum, tx) => sum + tx.commission_amount, 0));
+    const taxAmount = roundCurrency(periodTxns.reduce((sum, tx) => sum + tx.tax_amount, 0));
+    const platformFeeAmount = roundCurrency(periodTxns.reduce((sum, tx) => sum + tx.platform_fee, 0));
+    const settledAmount = roundCurrency(periodTxns.filter((tx) => tx.status === 'settled').reduce((sum, tx) => sum + tx.net_payout, 0));
+    const pendingSettlementAmount = roundCurrency(periodTxns.filter((tx) => tx.status === 'pending').reduce((sum, tx) => sum + tx.net_payout, 0));
+    const codCollectedAmount = roundCurrency(periodTxns.filter((tx) => tx.payment_mode === 'cod' && tx.status !== 'refunded').reduce((sum, tx) => sum + tx.net_payout, 0));
+    const onlinePaidAmount = roundCurrency(periodTxns.filter((tx) => tx.payment_mode !== 'cod' && tx.payment_status === 'paid').reduce((sum, tx) => sum + tx.net_payout, 0));
+    const avgOrderValue = periodTxns.length > 0 ? roundCurrency(netEarnings / periodTxns.length) : 0;
+
+    return {
+      period: periodKey,
+      netEarnings,
+      grossAmount,
+      subtotalAmount,
+      commissionAmount,
+      taxAmount,
+      platformFeeAmount,
+      totalBookings: periodBookings.length,
+      completedBookings,
+      activeBookings,
+      pendingBookings,
+      cancelledBookings,
+      transactionsCount: periodTxns.length,
+      avgOrderValue,
+      settledAmount,
+      pendingSettlementAmount,
+      codCollectedAmount,
+      onlinePaidAmount,
+    };
+  };
+
+  const summaries = {
+    today: buildPeriodSummary('today'),
+    week: buildPeriodSummary('week'),
+    month: buildPeriodSummary('month'),
+    year: buildPeriodSummary('year'),
+    all: buildPeriodSummary('all'),
+  };
+
+  // Build real DB trend buckets for every time filter
+  const buildTrends = () => {
+    const todaySlots = [
+      { label: '12A', startH: 0, endH: 4, earnings: 0, bookings: 0 },
+      { label: '4A', startH: 4, endH: 8, earnings: 0, bookings: 0 },
+      { label: '8A', startH: 8, endH: 12, earnings: 0, bookings: 0 },
+      { label: '12P', startH: 12, endH: 16, earnings: 0, bookings: 0 },
+      { label: '4P', startH: 16, endH: 20, earnings: 0, bookings: 0 },
+      { label: '8P', startH: 20, endH: 24, earnings: 0, bookings: 0 },
+    ];
+    for (const row of bookingRecordsWithPeriodParts) {
+      if (isInPeriod(row.parts, 'today')) {
+        const idx = Math.min(5, Math.floor((row.parts?.hour ?? 0) / 4));
+        todaySlots[idx].bookings++;
+      }
+    }
+    for (const tx of enrichedTransactions) {
+      if (isInPeriod(tx._parts, 'today')) {
+        const idx = Math.min(5, Math.floor((tx._parts?.hour ?? 0) / 4));
+        todaySlots[idx].earnings = roundCurrency(todaySlots[idx].earnings + tx.net_payout);
+      }
+    }
+
+    const weekLabels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const weekSlots = weekLabels.map((label) => ({ label, earnings: 0, bookings: 0 }));
+    for (const row of bookingRecordsWithPeriodParts) {
+      if (isInPeriod(row.parts, 'week')) {
+        const idx = Math.max(0, Math.min(6, (row.parts?.weekday ?? 1) - 1));
+        weekSlots[idx].bookings++;
+      }
+    }
+    for (const tx of enrichedTransactions) {
+      if (isInPeriod(tx._parts, 'week')) {
+        const idx = Math.max(0, Math.min(6, (tx._parts?.weekday ?? 1) - 1));
+        weekSlots[idx].earnings = roundCurrency(weekSlots[idx].earnings + tx.net_payout);
+      }
+    }
+
+    const monthSlots = ['W1', 'W2', 'W3', 'W4'].map((label) => ({ label, earnings: 0, bookings: 0 }));
+    const getWeekBucket = (day) => (day <= 7 ? 0 : (day <= 14 ? 1 : (day <= 21 ? 2 : 3)));
+    for (const row of bookingRecordsWithPeriodParts) {
+      if (isInPeriod(row.parts, 'month')) {
+        const idx = getWeekBucket(row.parts?.day ?? 1);
+        monthSlots[idx].bookings++;
+      }
+    }
+    for (const tx of enrichedTransactions) {
+      if (isInPeriod(tx._parts, 'month')) {
+        const idx = getWeekBucket(tx._parts?.day ?? 1);
+        monthSlots[idx].earnings = roundCurrency(monthSlots[idx].earnings + tx.net_payout);
+      }
+    }
+
+    const monthShort = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const yearSlots = monthShort.map((label) => ({ label, earnings: 0, bookings: 0 }));
+    for (const row of bookingRecordsWithPeriodParts) {
+      if (isInPeriod(row.parts, 'year')) {
+        const idx = Math.max(0, Math.min(11, (row.parts?.month ?? 1) - 1));
+        yearSlots[idx].bookings++;
+      }
+    }
+    for (const tx of enrichedTransactions) {
+      if (isInPeriod(tx._parts, 'year')) {
+        const idx = Math.max(0, Math.min(11, (tx._parts?.month ?? 1) - 1));
+        yearSlots[idx].earnings = roundCurrency(yearSlots[idx].earnings + tx.net_payout);
+      }
+    }
+
+    // All-time: group by month-year across observed data (or current year quarters if empty)
+    const allBucketsMap = new Map();
+    for (const row of bookingRecordsWithPeriodParts) {
+      if (!row.parts) continue;
+      const key = `${row.parts.year}-${String(row.parts.month).padStart(2, '0')}`;
+      const label = `${monthShort[row.parts.month - 1]} '${String(row.parts.year).slice(-2)}`;
+      if (!allBucketsMap.has(key)) allBucketsMap.set(key, { key, label, earnings: 0, bookings: 0 });
+      allBucketsMap.get(key).bookings++;
+    }
+    for (const tx of enrichedTransactions) {
+      if (!tx._parts) continue;
+      const key = `${tx._parts.year}-${String(tx._parts.month).padStart(2, '0')}`;
+      const label = `${monthShort[tx._parts.month - 1]} '${String(tx._parts.year).slice(-2)}`;
+      if (!allBucketsMap.has(key)) allBucketsMap.set(key, { key, label, earnings: 0, bookings: 0 });
+      const b = allBucketsMap.get(key);
+      b.earnings = roundCurrency(b.earnings + tx.net_payout);
+    }
+    let allSlots = Array.from(allBucketsMap.values())
+      .sort((a, b) => a.key.localeCompare(b.key))
+      .slice(-8)
+      .map(({ label, earnings, bookings }) => ({ label, earnings, bookings }));
+    if (allSlots.length === 0) {
+      allSlots = monthShort.slice(Math.max(0, nowParts.month - 4), nowParts.month).map((m) => ({
+        label: m,
+        earnings: 0,
+        bookings: 0,
+      }));
+    }
+
+    return {
+      today: todaySlots.map(({ label, earnings, bookings }) => ({ label, earnings, bookings })),
+      week: weekSlots,
+      month: monthSlots,
+      year: yearSlots,
+      all: allSlots,
+    };
+  };
+
+  const rawPeriod = String(query?.period || 'all').toLowerCase().trim();
+  const normalizedPeriod = ['today', 'day'].includes(rawPeriod)
+    ? 'today'
+    : (['week', 'month', 'year', 'all'].includes(rawPeriod) ? rawPeriod : 'all');
+
+  const statusFilter = String(query?.status || 'all').toLowerCase().trim();
+  const cleanTransactions = enrichedTransactions
+    .filter((tx) => {
+      if (normalizedPeriod !== 'all' && !isInPeriod(tx._parts, normalizedPeriod)) return false;
+      if (statusFilter !== 'all' && tx.status !== statusFilter && tx.payment_status !== statusFilter) return false;
+      return true;
+    })
+    .map(({ _parts, ...tx }) => tx);
+
+  const allCleanTransactions = enrichedTransactions.map(({ _parts, ...tx }) => tx);
+  const limitNum = Math.min(Math.max(Number(query?.limit) || 200, 1), 500);
+  const offsetNum = Math.max(Number(query?.offset) || 0, 0);
 
   return {
-    totalEarnings: Math.round(totalEarnings * 100) / 100,
-    completedJobs: completedBookings.length,
-    recentPayouts: completedBookings.slice(0, 20),
+    // Backwards-compatible fields preserved for existing integrations & tests:
+    totalEarnings: summaries.all.grossAmount,
+    completedJobs: summaries.all.completedBookings,
+    recentPayouts: allCleanTransactions.slice(offsetNum, offsetNum + limitNum),
+    // Enterprise DB-backed fields:
+    totalGrossEarnings: summaries.all.grossAmount,
+    totalSubtotalEarnings: summaries.all.subtotalAmount,
+    totalCommission: summaries.all.commissionAmount,
+    totalNetEarnings: summaries.all.netEarnings,
+    commissionRatePercent: fallbackCommissionPercent,
+    currency: 'INR',
+    bankConfigured: Boolean(profile.bank_account_number || profile.upi_id),
+    payoutAccountSummary: resolveProviderPayoutAccountLabel(profile, 'online'),
+    period: normalizedPeriod,
+    periodSummary: summaries[normalizedPeriod],
+    summaries,
+    trends: buildTrends(),
+    transactions: cleanTransactions.slice(offsetNum, offsetNum + limitNum),
+    allTransactionsCount: allCleanTransactions.length,
   };
 };
 
@@ -742,11 +1271,15 @@ export const getAllProfiles = async ({
   if (verification_status && verification_status !== 'all') {
     const statusFilter = String(verification_status).trim();
     if (statusFilter === 'pending') {
-      where.verification_status = { [Op.in]: ['underReview', 'under_review', 'pending', 'notSubmitted'] };
+      where.verification_status = { [Op.in]: ['underReview', 'under_review', 'pending', 'notSubmitted', 'not_submitted'] };
     } else if (statusFilter === 'underReview' || statusFilter === 'under_review') {
       where.verification_status = { [Op.in]: ['underReview', 'under_review', 'pending'] };
     } else if (statusFilter === 'actionRequired' || statusFilter === 'action_required') {
       where.verification_status = { [Op.in]: ['actionRequired', 'action_required'] };
+    } else if (statusFilter === 'notSubmitted' || statusFilter === 'not_submitted') {
+      where.verification_status = { [Op.in]: ['notSubmitted', 'not_submitted'] };
+    } else if (statusFilter === 'verified' || statusFilter === 'approved') {
+      where.verification_status = { [Op.in]: ['verified', 'approved'] };
     } else {
       where.verification_status = statusFilter;
     }
@@ -783,11 +1316,15 @@ export const getAllProfiles = async ({
 
   const result = await ServiceProviderProfile.findAndCountAll({
     where,
-    include: providerDefaultInclude,
+    include: providerBaseInclude,
+    distinct: true,
     order: orderClause,
     limit: safeLimit,
     offset,
   });
+
+  result.rows = dedupeRowsById(result.rows);
+  await attachUserProfiles(result.rows);
 
   const providerIds = result.rows.map((r) => r.id).filter(Boolean);
   if (providerIds.length > 0) {
@@ -811,10 +1348,12 @@ export const getAllProfiles = async ({
 };
 
 export const getProfileById = async (id) => {
-  return await ServiceProviderProfile.findOne({
+  const profile = await ServiceProviderProfile.findOne({
     where: { id, is_deleted: false },
-    include: providerDefaultInclude,
+    include: providerBaseInclude,
   });
+  await attachUserProfiles(profile);
+  return profile;
 };
 
 export const updateProfile = async (id, updateData) => {
@@ -837,21 +1376,25 @@ export const bulkSoftDeleteProfiles = async (ids, deletedRemarks, updated_by) =>
 };
 
 export const getPendingVerifications = async () => {
-  return await ServiceProviderProfile.findAll({
+  const profiles = await ServiceProviderProfile.findAll({
     where: {
       is_deleted: false,
       verification_status: { [Op.in]: ['underReview', 'actionRequired'] }
     },
-    include: providerDefaultInclude,
+    include: providerBaseInclude,
   });
+  const unique = dedupeRowsById(profiles);
+  await attachUserProfiles(unique);
+  return unique;
 };
 
 export const verifyProfile = async (id, { is_verified, verification_status, remarks }, adminUserId) => {
   const profile = await ServiceProviderProfile.findOne({
     where: { id, is_deleted: false },
-    include: providerDefaultInclude,
+    include: providerBaseInclude,
   });
   if (!profile) return null;
+  await attachUserProfiles(profile);
 
   // Strict Server-Side Verification Gate when setting is_verified = true or status = 'verified'
   if (is_verified || verification_status === 'verified') {
@@ -1522,9 +2065,10 @@ export const getProviderDocumentsForAdmin = async (providerId) => {
   await ensureProviderKycSchemaReady();
   const profile = await ServiceProviderProfile.findOne({
     where: { id: providerId, is_deleted: false },
-    include: providerDefaultInclude,
+    include: providerBaseInclude,
   });
   if (!profile) return null;
+  await attachUserProfiles(profile);
 
   const docs = await ProviderDocument.findAll({
     where: { provider_id: profile.id, is_deleted: false },
@@ -1540,10 +2084,11 @@ export const getProviderDocumentsForAdmin = async (providerId) => {
 
   const check = profile.user_id ? await getRequiredDocuments(profile.user_id) : null;
   const checklist = Array.isArray(check?.checklist) ? check.checklist : [];
+  const commonDocs = Array.isArray(check?.common_documents) ? check.common_documents : [];
   const mandatoryReqs = check?.summary?.mandatory ?? 0;
   const mandatorySatisfied = check?.summary?.satisfied_mandatory ?? 0;
   const totalReqs = check?.summary?.total ?? 0;
-  const expiredCount = checklist.filter((c) => c.is_expired || c.review_status === 'expired').length;
+  const expiredCount = [...commonDocs, ...checklist].filter((c) => c.is_expired || c.review_status === 'expired').length;
 
   const resolvedCategory = check?.category || (
     profile.service_category_id

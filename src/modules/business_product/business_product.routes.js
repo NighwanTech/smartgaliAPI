@@ -1,7 +1,7 @@
 import express from 'express';
 import fs from 'fs';
 import * as productController from './business_product.controller.js';
-import { authenticate, requireGlobalAdmin } from '../../middleware/auth.middleware.js';
+import { authenticate, requireGlobalAdmin, requireBusinessOwnerOrAdmin } from '../../middleware/auth.middleware.js';
 import {
   requireBusinessOwnership,
   requireProductOwnership,
@@ -22,7 +22,7 @@ router.get('/public/:businessId', productController.getPublicProductsByBusiness)
 /**
  * 2. All subsequent merchant & catalog endpoints require valid authentication!
  */
-router.use(authenticate);
+router.use(authenticate, requireBusinessOwnerOrAdmin);
 
 /**
  * 3. Product media upload & cleanup

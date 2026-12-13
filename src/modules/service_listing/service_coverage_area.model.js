@@ -97,7 +97,7 @@ const ServiceCoverageArea = sequelize.define('ServiceCoverageArea', {
     },
   },
   resolved_radius_km: {
-    type: DataTypes.DECIMAL(6, 2),
+    type: DataTypes.DECIMAL(10, 2),
     allowNull: true,
   },
   is_active: {

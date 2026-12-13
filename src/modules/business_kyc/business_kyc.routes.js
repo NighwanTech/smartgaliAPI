@@ -1,7 +1,7 @@
 import express from 'express';
 import * as businessKycController from './business_kyc.controller.js';
 import { uploadProviderDocument } from '../../utils/fileUpload.js';
-import { authenticate, optionalAuthenticate, requireGlobalAdmin } from '../../middleware/auth.middleware.js';
+import { authenticate, optionalAuthenticate, requireGlobalAdmin, requireBusinessOwnerOrAdmin } from '../../middleware/auth.middleware.js';
 import { requireBusinessOwnership } from '../../middleware/businessAuth.middleware.js';
 
 const router = express.Router();
@@ -38,6 +38,7 @@ router.get('/requirements', optionalAuthenticate, businessKycController.getRequi
 router.post(
   '/upload-document',
   authenticate,
+  requireBusinessOwnerOrAdmin,
   extractUploadedDoc,
   businessKycController.uploadBusinessKycDocument
 );
@@ -56,11 +57,14 @@ router.put('/documents/:documentId/verify', authenticate, requireGlobalAdmin, bu
 router.get(
   '/business/:businessId/documents',
   authenticate,
+  requireBusinessOwnerOrAdmin,
+  requireBusinessOwnership,
   businessKycController.getDocumentsForBusiness
 );
 router.post(
   '/business/:businessId/documents',
   authenticate,
+  requireBusinessOwnerOrAdmin,
   requireBusinessOwnership,
   businessKycController.saveDocumentsForBusiness
 );

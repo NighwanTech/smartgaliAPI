@@ -2,7 +2,7 @@ import express from 'express';
 import * as businessProfileController from './business_profile.controller.js';
 import * as businessKycController from '../business_kyc/business_kyc.controller.js';
 import { uploadImage } from '../../utils/fileUpload.js';
-import { authenticate, optionalAuthenticate, requireGlobalAdmin } from '../../middleware/auth.middleware.js';
+import { authenticate, optionalAuthenticate, requireGlobalAdmin, requireBusinessOwnerOrAdmin } from '../../middleware/auth.middleware.js';
 import { requireBusinessOwnership } from '../../middleware/businessAuth.middleware.js';
 import { requireSocietyRole } from '../../middleware/societyAuth.middleware.js';
 import SocietyBusinessAccess from './society_business_access.model.js';
@@ -66,6 +66,7 @@ const extractBusinessMedia = (req, res, next) => {
 router.post(
   '/upload-media',
   authenticate,
+  requireBusinessOwnerOrAdmin,
   extractBusinessMedia,
   businessProfileController.uploadBusinessMedia
 );
@@ -74,6 +75,7 @@ router.post(
 router.post(
   '/',
   authenticate,
+  requireBusinessOwnerOrAdmin,
   uploadImage('business').single('logo'),
   businessProfileController.createProfile
 );
@@ -85,7 +87,7 @@ router.get('/nearby', optionalAuthenticate, businessProfileController.getNearbyB
 router.get('/search-suggestions', optionalAuthenticate, businessProfileController.getSearchSuggestions);
 
 // Current owner profile
-router.get('/me', authenticate, businessProfileController.getMyProfile);
+router.get('/me', authenticate, requireBusinessOwnerOrAdmin, businessProfileController.getMyProfile);
 
 // Resident Follow & Shop Updates routes (must precede '/:id')
 router.get('/following/me', authenticate, businessProfileController.getFollowedBusinesses);
@@ -130,19 +132,21 @@ router.delete('/:id/follow', authenticate, businessProfileController.unfollowBus
 router.put(
   '/:id',
   authenticate,
+  requireBusinessOwnerOrAdmin,
   attachBusinessIdParam,
   uploadImage('business').single('logo'),
   businessProfileController.updateProfile
 );
-router.delete('/:id', authenticate, attachBusinessIdParam, businessProfileController.deleteProfile);
+router.delete('/:id', authenticate, requireBusinessOwnerOrAdmin, attachBusinessIdParam, businessProfileController.deleteProfile);
 
 // Business location & coverage configuration routes
-router.get('/:id/documents', authenticate, businessKycController.getDocumentsForBusiness);
-router.post('/:id/documents', authenticate, attachBusinessIdParam, businessKycController.saveDocumentsForBusiness);
+router.get('/:id/documents', authenticate, requireBusinessOwnerOrAdmin, attachBusinessIdParam, businessKycController.getDocumentsForBusiness);
+router.post('/:id/documents', authenticate, requireBusinessOwnerOrAdmin, attachBusinessIdParam, businessKycController.saveDocumentsForBusiness);
 router.get('/:id/coverage', optionalAuthenticate, businessProfileController.getBusinessCoverage);
 router.put(
   '/:id/coverage',
   authenticate,
+  requireBusinessOwnerOrAdmin,
   attachBusinessIdParam,
   businessProfileController.updateBusinessCoverage
 );
@@ -154,6 +158,7 @@ router.get(
 router.post(
   '/:id/society-access',
   authenticate,
+  requireBusinessOwnerOrAdmin,
   attachBusinessIdParam,
   businessProfileController.requestSocietyAccess
 );

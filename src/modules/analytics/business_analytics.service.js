@@ -628,7 +628,7 @@ export const updateBusinessLeadStatus = async (leadId, newStatus, ownerUserId = 
       where: { id: lead.business_id, userId: ownerUserId, is_deleted: false },
       attributes: ['id'],
     });
-    if (!biz && Number(lead.business_id) !== 101) {
+    if (!biz) {
       const err = new Error('Access denied for this lead');
       err.statusCode = 403;
       throw err;

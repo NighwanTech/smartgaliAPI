@@ -1,5 +1,11 @@
 import express from 'express';
 import * as businessOfferController from './business_offer.controller.js';
+import {
+  authenticate,
+  optionalAuthenticate,
+  requireBusinessOwnerOrAdmin,
+} from '../../middleware/auth.middleware.js';
+import { requireBusinessOwnership } from '../../middleware/businessAuth.middleware.js';
 
 const router = express.Router();
 
@@ -10,14 +16,17 @@ const router = express.Router();
  *   description: Enterprise Bulk Offer Campaigns, Discount Groups & Scopes APIs
  */
 
-router.post('/', businessOfferController.createOffer);
-router.post('/preview', businessOfferController.previewOfferCampaign);
-router.get('/', businessOfferController.getAllOffers);
-router.get('/business/:businessId/eligible-catalog', businessOfferController.getEligibleCatalogForOffers);
-router.get('/business/:businessId', businessOfferController.getOffersByBusiness);
-router.get('/:id', businessOfferController.getOfferById);
-router.put('/:id', businessOfferController.updateOffer);
-router.patch('/:id/toggle', businessOfferController.toggleOfferStatus);
-router.delete('/:id', businessOfferController.deleteOffer);
+// Public storefront offer discovery (Residents & guests)
+router.get('/', optionalAuthenticate, businessOfferController.getAllOffers);
+router.get('/business/:businessId', optionalAuthenticate, businessOfferController.getOffersByBusiness);
+router.get('/:id', optionalAuthenticate, businessOfferController.getOfferById);
+
+// Business Owner merchant campaign management
+router.post('/', authenticate, requireBusinessOwnerOrAdmin, requireBusinessOwnership, businessOfferController.createOffer);
+router.post('/preview', authenticate, requireBusinessOwnerOrAdmin, requireBusinessOwnership, businessOfferController.previewOfferCampaign);
+router.get('/business/:businessId/eligible-catalog', authenticate, requireBusinessOwnerOrAdmin, requireBusinessOwnership, businessOfferController.getEligibleCatalogForOffers);
+router.put('/:id', authenticate, requireBusinessOwnerOrAdmin, businessOfferController.updateOffer);
+router.patch('/:id/toggle', authenticate, requireBusinessOwnerOrAdmin, businessOfferController.toggleOfferStatus);
+router.delete('/:id', authenticate, requireBusinessOwnerOrAdmin, businessOfferController.deleteOffer);
 
 export default router;

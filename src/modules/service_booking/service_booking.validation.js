@@ -50,6 +50,7 @@ export const scheduleBookingSchema = Joi.object({
   scheduled_at: Joi.date().iso().required(),
   time_slot: Joi.string().trim().max(100).required(),
   notes: Joi.string().trim().max(1000).allow(null, '').optional(),
+  reason: Joi.string().trim().max(1000).allow(null, '').optional(),
 });
 
 export const startBookingSchema = Joi.object({
@@ -58,7 +59,7 @@ export const startBookingSchema = Joi.object({
 });
 
 export const transitionBookingSchema = Joi.object({
-  action: Joi.string().valid('accept', 'reject', 'schedule', 'on_the_way', 'start', 'complete', 'cancel').required(),
+  action: Joi.string().valid('accept', 'reject', 'schedule', 'propose_reschedule', 'on_the_way', 'start', 'complete', 'cancel').required(),
   doorstep_pin: Joi.string().trim().pattern(/^\d{4}$/).optional(),
   reason: Joi.string().trim().max(1000).allow(null, '').optional(),
   scheduled_at: Joi.date().iso().optional(),

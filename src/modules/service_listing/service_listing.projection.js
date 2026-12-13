@@ -97,6 +97,11 @@ export const toPublicServiceListing = (listing) => {
     execution_method_id: raw.execution_method_id ? Number(raw.execution_method_id) : (raw.execution_method?.id ? Number(raw.execution_method.id) : null),
     execution_method: raw.execution_method ? { id: Number(raw.execution_method.id), code: raw.execution_method.code, name: raw.execution_method.name } : null,
     min_duration: raw.min_duration_option ? { id: Number(raw.min_duration_option.id), label: raw.min_duration_option.label, minutes: raw.min_duration_option.minutes } : null,
+    slot_duration_id: raw.slot_duration_id ? Number(raw.slot_duration_id) : null,
+    slot_duration: raw.slot_duration ? { id: Number(raw.slot_duration.id), label: raw.slot_duration.label, minutes: Number(raw.slot_duration.minutes) } : null,
+    booking_capacity_id: raw.booking_capacity_id ? Number(raw.booking_capacity_id) : null,
+    booking_capacity: raw.booking_capacity ? { id: Number(raw.booking_capacity.id), label: raw.booking_capacity.label, capacity: Number(raw.booking_capacity.capacity) } : null,
+    slot_config: raw.slot_config && typeof raw.slot_config === 'object' ? raw.slot_config : null,
     material_policy: raw.material_policy ? { id: Number(raw.material_policy.id), code: raw.material_policy.code, name: raw.material_policy.name } : null,
     charge_type: raw.charge_type ? { id: Number(raw.charge_type.id), code: raw.charge_type.code, name: raw.charge_type.name } : null,
     packages: Array.isArray(raw.packages) ? raw.packages.map(p => ({

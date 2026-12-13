@@ -35,14 +35,90 @@ export const coverageAreaItemSchema = Joi.object({
   origin_longitude: Joi.number().min(-180).max(180).allow(null).optional(),
   origin_address: Joi.string().trim().max(255).allow(null, '').optional(),
   radius_option_id: Joi.number().integer().positive().allow(null).optional(),
-  resolved_radius_km: Joi.number().min(0.5).max(150).allow(null).optional(),
-  custom_radius_km: Joi.number().min(0.5).max(150).allow(null).optional(),
-  radius_km: Joi.number().min(0.5).max(1000).allow(null).optional(),
+  resolved_radius_km: Joi.number().min(0.5).allow(null).optional(),
+  custom_radius_km: Joi.number().min(0.5).allow(null).optional(),
+  radius_km: Joi.number().min(0.5).allow(null).optional(),
   radius_label: Joi.string().trim().max(120).allow(null, '').optional(),
   society_access_status: Joi.string().trim().max(50).allow(null, '').optional(),
   is_active: Joi.boolean().default(true),
   display_order: Joi.number().integer().min(0).default(0),
 }).unknown(true);
+
+const clockStringSchema = Joi.string()
+  .trim()
+  .pattern(/^([01]?\d|2[0-3]):[0-5]\d(\s?(AM|PM))?$/i)
+  .messages({ 'string.pattern.base': 'Clock time must be in HH:mm or hh:mm AM/PM format' });
+
+export const customSlotItemSchema = Joi.object({
+  id: Joi.string().trim().max(80).allow(null, '').optional(),
+  startTime: clockStringSchema.required(),
+  endTime: clockStringSchema.required(),
+  label: Joi.string().trim().max(100).allow(null, '').optional(),
+  capacity: Joi.number().integer().min(1).max(50).default(1),
+  isActive: Joi.boolean().default(true),
+  weekdays: Joi.array().items(Joi.number().integer().min(1).max(7)).optional(),
+});
+
+const dateOverrideEntrySchema = Joi.object({
+  isClosed: Joi.boolean().default(false),
+  reason: Joi.string().trim().max(255).allow(null, '').optional(),
+  blockedSlots: Joi.array().items(Joi.string().trim().max(100)).default([]),
+  slotCapacityOverrides: Joi.object().pattern(
+    Joi.string().trim().max(100),
+    Joi.number().integer().min(0).max(50),
+  ).default({}),
+  extraSlots: Joi.array().items(customSlotItemSchema).default([]),
+}).unknown(true);
+
+export const slotConfigSchema = Joi.object({
+  schedulingMode: Joi.string().valid('AUTO', 'CUSTOM', 'HYBRID').default('AUTO'),
+  useProviderDefaults: Joi.boolean().default(false),
+  workingDays: Joi.array().items(Joi.number().integer().min(1).max(7)).min(1).max(7).optional(),
+  weeklySchedule: Joi.array().items(Joi.object({
+    dayName: Joi.string().trim().max(20).optional(),
+    weekday: Joi.number().integer().min(1).max(7).required(),
+    isWorking: Joi.boolean().required(),
+    startTime: clockStringSchema.required(),
+    endTime: clockStringSchema.required(),
+  })).optional(),
+  openingTime: clockStringSchema.optional(),
+  closingTime: clockStringSchema.optional(),
+  slotDurationMinutes: Joi.number().integer().min(15).max(480).allow(null).optional(),
+  bufferDurationMinutes: Joi.number().integer().min(0).max(180).allow(null).optional(),
+  capacity: Joi.number().integer().min(1).max(50).allow(null).optional(),
+  maxBookingsPerDay: Joi.number().integer().min(1).max(200).allow(null).optional(),
+  minLeadTimeMinutes: Joi.number().integer().min(0).max(4320).allow(null).optional(),
+  bookingHorizonDays: Joi.number().integer().min(1).max(180).allow(null).optional(),
+  acceptSameDayEmergency: Joi.boolean().optional(),
+  lunchBreak: Joi.object({
+    enabled: Joi.boolean().default(false),
+    startTime: clockStringSchema.allow(null, '').optional(),
+    endTime: clockStringSchema.allow(null, '').optional(),
+  }).optional(),
+  customSlots: Joi.array().items(customSlotItemSchema).max(60).default([]),
+  disabledDefaultSlots: Joi.array().items(Joi.string().trim().max(100)).max(100).default([]),
+  dateOverrides: Joi.object().pattern(
+    Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/),
+    dateOverrideEntrySchema,
+  ).default({}),
+  exceptions: Joi.array().items(Joi.object({
+    id: Joi.string().optional(),
+    date: Joi.alternatives().try(Joi.date().iso(), Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/)).required(),
+    reason: Joi.string().trim().max(255).allow(null, '').optional(),
+    isFullDay: Joi.boolean().default(true),
+  })).default([]),
+}).unknown(true);
+
+export const dateSlotOverrideActionSchema = Joi.object({
+  date: Joi.string().trim().pattern(/^\d{4}-\d{2}-\d{2}$/).required(),
+  isClosed: Joi.boolean().optional(),
+  reason: Joi.string().trim().max(255).allow(null, '').optional(),
+  slot: Joi.string().trim().max(100).allow(null, '').optional(),
+  isBlocked: Joi.boolean().optional(),
+  capacityOverride: Joi.number().integer().min(0).max(50).allow(null).optional(),
+  extraSlot: customSlotItemSchema.optional(),
+  removeExtraSlotId: Joi.string().trim().max(80).optional(),
+});
 
 export const createListingSchema = Joi.object({
   title: Joi.string().trim().min(3).max(255).required(),
@@ -79,6 +155,7 @@ export const createListingSchema = Joi.object({
   radius_option_id: Joi.number().integer().positive().allow(null).optional(),
   slot_duration_id: Joi.number().integer().positive().allow(null).optional(),
   booking_capacity_id: Joi.number().integer().positive().allow(null).optional(),
+  slot_config: slotConfigSchema.allow(null).optional(),
 
   // Child Packages & Addons
   packages: Joi.array().items(packageItemSchema).default([]),
@@ -119,6 +196,7 @@ export const updateListingSchema = Joi.object({
   radius_option_id: Joi.number().integer().positive().allow(null).optional(),
   slot_duration_id: Joi.number().integer().positive().allow(null).optional(),
   booking_capacity_id: Joi.number().integer().positive().allow(null).optional(),
+  slot_config: slotConfigSchema.allow(null).optional(),
 
   // Child Packages & Addons
   packages: Joi.array().items(packageItemSchema).optional(),

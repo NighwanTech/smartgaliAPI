@@ -79,7 +79,7 @@ export const getMyOverviewStats = async (req, res, next) => {
 export const getMyEarnings = async (req, res, next) => {
   try {
     const userId = req.user?.id || req.user?.userId;
-    const earnings = await serviceProviderProfileService.getMyEarnings(userId);
+    const earnings = await serviceProviderProfileService.getMyEarnings(userId, req.query);
     return successResponse(res, 200, 'Earnings fetched successfully', earnings);
   } catch (error) {
     next(error);

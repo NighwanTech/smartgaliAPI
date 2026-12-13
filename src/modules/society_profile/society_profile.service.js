@@ -74,8 +74,12 @@ export const getAllProfiles = async (query = {}) => {
   const offset = (page - 1) * limit;
 
   const where = { is_deleted: false };
-  if (query.search) {
-    where.society_name = { [Op.like]: `%${query.search.trim()}%` };
+  if (query.search && String(query.search).trim()) {
+    const q = `%${String(query.search).trim()}%`;
+    where[Op.or] = [
+      { society_name: { [Op.like]: q } },
+      { address: { [Op.like]: q } },
+    ];
   }
 
   const { rows, count } = await SocietyProfile.findAndCountAll({

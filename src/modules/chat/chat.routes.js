@@ -225,6 +225,11 @@ router.put('/:chatId/mute', bindAuthenticatedIdentity('userId'), verifyChatMembe
  */
 router.put('/:chatId/pin', bindAuthenticatedIdentity('userId'), verifyChatMember, chatController.pinChat);
 
+// Enterprise per-user clear / delete chat (participant-accessible for 1:1 and group chats)
+router.post('/bulk-delete-for-me', bindAuthenticatedIdentity('userId'), chatController.bulkDeleteChatsForMe);
+router.post('/:chatId/clear', bindAuthenticatedIdentity('userId'), verifyChatMember, chatController.clearChatForMe);
+router.delete('/:chatId/delete-for-me', bindAuthenticatedIdentity('userId'), verifyChatMember, chatController.deleteChatForMe);
+
 // ─────────────────────────────────────────────────────────────────────────────
 // LEGACY CRUD
 // ─────────────────────────────────────────────────────────────────────────────

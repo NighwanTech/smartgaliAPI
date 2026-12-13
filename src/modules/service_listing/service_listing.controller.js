@@ -336,3 +336,34 @@ export const deleteListingCoverage = async (req, res, next) => {
     next(error);
   }
 };
+
+export const getListingSlotInventory = async (req, res, next) => {
+  try {
+    const targetDate = (req.query.date || new Date().toISOString().split('T')[0]).toString();
+    const inventory = await serviceListingService.getListingSlotInventory(req.params.id, targetDate, req.user);
+    return successResponse(res, 200, 'Listing slot inventory retrieved successfully', inventory);
+  } catch (error) {
+    if (error.statusCode) return errorResponse(res, error.statusCode, error.message);
+    next(error);
+  }
+};
+
+export const updateListingSlotConfig = async (req, res, next) => {
+  try {
+    const updated = await serviceListingService.updateListingSlotConfig(req.params.id, req.body, req.user);
+    return successResponse(res, 200, 'Listing slot configuration updated successfully', updated);
+  } catch (error) {
+    if (error.statusCode) return errorResponse(res, error.statusCode, error.message);
+    next(error);
+  }
+};
+
+export const updateListingDateSlotOverride = async (req, res, next) => {
+  try {
+    const inventory = await serviceListingService.updateListingDateSlotOverride(req.params.id, req.body, req.user);
+    return successResponse(res, 200, 'Date slot availability updated successfully', inventory);
+  } catch (error) {
+    if (error.statusCode) return errorResponse(res, error.statusCode, error.message);
+    next(error);
+  }
+};

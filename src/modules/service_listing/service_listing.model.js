@@ -165,6 +165,26 @@ const ServiceListing = sequelize.define('ServiceListing', {
   radius_option_id: { type: DataTypes.BIGINT, allowNull: true },
   slot_duration_id: { type: DataTypes.BIGINT, allowNull: true },
   booking_capacity_id: { type: DataTypes.BIGINT, allowNull: true },
+  slot_config: {
+    type: DataTypes.TEXT('long'),
+    allowNull: true,
+    get() {
+      const raw = this.getDataValue('slot_config');
+      if (!raw) return null;
+      try {
+        return typeof raw === 'string' ? JSON.parse(raw) : raw;
+      } catch (_) {
+        return null;
+      }
+    },
+    set(val) {
+      if (val === undefined || val === null) {
+        this.setDataValue('slot_config', null);
+      } else {
+        this.setDataValue('slot_config', typeof val === 'object' ? JSON.stringify(val) : val);
+      }
+    },
+  },
 
   ...commonFields
 }, {

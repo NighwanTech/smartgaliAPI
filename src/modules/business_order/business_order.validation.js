@@ -31,7 +31,20 @@ export const quoteOrderSchema = Joi.object({
 export const createOrderSchema = Joi.object({
   business_id: Joi.number().integer().positive().required(),
   customer_name: Joi.string().trim().min(2).max(255).required(),
-  customer_phone: Joi.string().trim().min(6).max(20).required(),
+  customer_phone: Joi.string()
+    .trim()
+    .custom((value, helpers) => {
+      const cleaned = String(value || '').replace(/\s+/g, '');
+      if (/[a-zA-Z]/.test(cleaned)) {
+        return helpers.message('Mobile number must contain digits only (no letters or words).');
+      }
+      const digits = cleaned.replace(/^\+?91(?=\d{10}$)/, '');
+      if (!/^\d{10}$/.test(digits) || /^(\d)\1{9}$/.test(digits)) {
+        return helpers.message('Please enter a valid 10-digit mobile number.');
+      }
+      return digits;
+    })
+    .required(),
   customer_email: Joi.string().trim().email().allow('', null).optional(),
   customer_address: Joi.string().trim().max(1000).allow('', null).optional(),
   special_instructions: Joi.string().trim().max(1000).allow('', null).optional(),

@@ -222,7 +222,7 @@ export const getAvailableSlotsForListing = async (req, res, next) => {
   try {
     const { listingId } = req.params;
     const { date } = req.query;
-    const targetDate = date || new Date().toISOString().split('T')[0];
+    const targetDate = date || new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
     const data = await serviceBookingService.getAvailableSlots(listingId, targetDate);
     return successResponse(res, 200, 'Available slots fetched successfully', data);
   } catch (error) {

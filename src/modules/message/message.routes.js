@@ -432,6 +432,14 @@ router.delete(
   messageController.deleteForEveryone
 );
 
+router.post(
+  '/chat/:chatId/bulk-delete',
+  messageActionLimiter,
+  bindAuthenticatedIdentity('userId'),
+  verifyChatMember,
+  messageController.bulkDeleteChatMessages
+);
+
 /**
  * @swagger
  * /api/v1/message/{id}/forward:

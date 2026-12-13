@@ -8,16 +8,18 @@ import sequelize from '../../config/db.js';
 import Chat from './chat.model.js';
 import ChatParticipant from '../chat_participant/chat_participant.model.js';
 import Message from '../message/message.model.js';
+import MessageDeletion from '../message_deletion/message_deletion.model.js';
 import User from '../user/user.model.js';
 import UserProfile from '../userProfile/userProfile.model.js';
 import Community from '../community/community.model.js';
 import Event from '../event/event.model.js';
 import BusinessProfile from '../business_profile/business_profile.model.js';
+import fs from 'fs';
 import path from 'path';
 import env from '../../config/env.js';
 import { normalizeMediaUrl } from '../../utils/mediaUrl.js';
 import { getOnlineFlagsForPush } from '../../infrastructure/presence/presence.js';
-import { isUserOnlineLocal } from '../../socket.js';
+import { getIO, isUserOnlineLocal } from '../../socket.js';
 
 const normalizeRecipientPhone = (value) => {
   const trimmed = String(value ?? '').trim();
@@ -163,6 +165,51 @@ export const getMyChats = async (userId) => {
   ]);
 
   const lastMessageById = new Map(lastMessages.map((m) => [Number(m.id), m]));
+
+  // Respect per-user message deletions for chat list preview (WhatsApp-style)
+  let deletedLastMessageIds = new Set();
+  if (lastMessageIds.length > 0 && MessageDeletion?.findAll) {
+    try {
+      const hiddenRows = await MessageDeletion.findAll({
+        where: { message_id: lastMessageIds, user_id: userId },
+        attributes: ['message_id'],
+      });
+      deletedLastMessageIds = new Set(hiddenRows.map((r) => Number(r.message_id)));
+    } catch (_) {}
+  }
+
+  const replacementLastByChatId = new Map();
+  if (deletedLastMessageIds.size > 0) {
+    const affectedChatIds = entries
+      .filter((e) => deletedLastMessageIds.has(Number(e.chat.last_message_id)))
+      .map((e) => Number(e.chat.id));
+    await Promise.all(
+      affectedChatIds.map(async (cid) => {
+        try {
+          const userHiddenIds = await MessageDeletion.findAll({
+            where: { user_id: userId },
+            attributes: ['message_id'],
+            raw: true,
+          });
+          const excluded = userHiddenIds.map((r) => Number(r.message_id));
+          const latestVisible = await Message.findOne({
+            where: {
+              chat_id: cid,
+              is_deleted: false,
+              ...(excluded.length > 0 ? { id: { [Op.notIn]: excluded } } : {}),
+            },
+            order: [['id', 'DESC']],
+            attributes: ['id', 'message', 'message_type', 'media_url', 'created_at', 'sender_id'],
+            include: [{ model: User, as: 'sender', attributes: ['userId', 'userName'] }],
+          });
+          replacementLastByChatId.set(cid, latestVisible ?? null);
+        } catch (_) {
+          replacementLastByChatId.set(cid, null);
+        }
+      }),
+    );
+  }
+
   const otherUserByChatId = new Map(
     otherParticipants
       .filter((row) => row.user)
@@ -175,21 +222,27 @@ export const getMyChats = async (userId) => {
     ]),
   );
 
-  const result = entries.map(({ p, chat }) => ({
-    ...chat,
-    participant_count: participantCountByChatId.get(Number(chat.id)) ?? null,
-    unread_count:      p.unread_count,
-    is_pinned_by_me:   p.is_pinned,
-    is_muted:          p.is_muted,
-    muted_until:       p.muted_until,
-    nickname:          p.nickname,
-    last_message:      chat.last_message_id
-      ? (lastMessageById.get(Number(chat.last_message_id)) ?? null)
-      : null,
-    other_user: chat.chat_type === 'one_to_one'
-      ? (otherUserByChatId.get(Number(chat.id)) ?? null)
-      : null,
-  }));
+  const result = entries.map(({ p, chat }) => {
+    const lastId = Number(chat.last_message_id);
+    const visibleLast = !lastId
+      ? null
+      : deletedLastMessageIds.has(lastId)
+        ? (replacementLastByChatId.get(Number(chat.id)) ?? null)
+        : (lastMessageById.get(lastId) ?? null);
+    return {
+      ...chat,
+      participant_count: participantCountByChatId.get(Number(chat.id)) ?? null,
+      unread_count:      p.unread_count,
+      is_pinned_by_me:   p.is_pinned,
+      is_muted:          p.is_muted,
+      muted_until:       p.muted_until,
+      nickname:          p.nickname,
+      last_message:      visibleLast,
+      other_user: chat.chat_type === 'one_to_one'
+        ? (otherUserByChatId.get(Number(chat.id)) ?? null)
+        : null,
+    };
+  });
 
   // Overlay live Redis/socket online presence onto one_to_one other_user profiles
   const otherUserIds = result
@@ -224,40 +277,113 @@ export const getMyChats = async (userId) => {
   });
 };
 
+const hydrateOneToOneChat = async (chatRecord, targetUserId) => {
+  const plainChat = typeof chatRecord?.toJSON === 'function'
+    ? chatRecord.toJSON()
+    : { ...chatRecord };
+
+  let plainOther = null;
+  if (targetUserId) {
+    const targetUser = await User.findOne({
+      where: { userId: targetUserId, is_deleted: false },
+      attributes: ['userId', 'userName', 'phone'],
+      include: [
+        {
+          model: UserProfile,
+          as: 'profile',
+          attributes: ['fullName', 'avatarUrl', 'is_online', 'last_seen'],
+          required: false,
+        },
+      ],
+    });
+    if (targetUser) {
+      plainOther = typeof targetUser.toJSON === 'function'
+        ? targetUser.toJSON()
+        : { ...targetUser };
+      let isLiveOnline = isUserOnlineLocal(Number(targetUserId));
+      try {
+        const flags = await getOnlineFlagsForPush([Number(targetUserId)]);
+        if (flags.get(Number(targetUserId)) === true) {
+          isLiveOnline = true;
+        }
+      } catch (_) {}
+      if (plainOther.profile && typeof plainOther.profile === 'object') {
+        plainOther.profile = { ...plainOther.profile, is_online: isLiveOnline };
+      } else {
+        plainOther.is_online = isLiveOnline;
+      }
+    }
+  }
+
+  return {
+    ...plainChat,
+    participant_count: 2,
+    other_user: plainOther,
+  };
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 2. Get or Create One-to-One Chat
 //    Idempotent — returns existing chat if one already exists between two users.
 // ─────────────────────────────────────────────────────────────────────────────
 export const getOrCreateOneToOneChat = async ({ userId, targetUserId, created_by }) => {
-  // Find an existing one_to_one chat that contains BOTH users
-  const existingParticipation = await ChatParticipant.findOne({
-    where: { user_id: userId, is_deleted: false },
-    include: [
-      {
-        model: Chat, as: 'chat',
-        where: { chat_type: 'one_to_one', is_deleted: false },
-        required: true,
-      },
-    ],
+  // Find all 1:1 chats containing userId (including previously deleted-for-me chats
+  // so reopening a deleted 1:1 chat reactivates the canonical room cleanly instead
+  // of creating a duplicate chat).
+  const myParticipations = await ChatParticipant.findAll({
+    where: { user_id: userId },
+    attributes: ['id', 'chat_id', 'is_deleted'],
   });
 
-  if (existingParticipation) {
-    // Verify the target user is also in that chat
-    const chatIds = (await ChatParticipant.findAll({
-      where: { user_id: userId, is_deleted: false },
-      attributes: ['chat_id'],
-    })).map((p) => p.chat_id);
-
+  if (myParticipations.length > 0) {
+    const myByChatId = new Map(myParticipations.map((p) => [Number(p.chat_id), p]));
+    const chatIds = myParticipations.map((p) => p.chat_id);
     const targetParticipation = await ChatParticipant.findOne({
-      where: { user_id: targetUserId, chat_id: chatIds, is_deleted: false },
-      include: [{ model: Chat, as: 'chat', where: { chat_type: 'one_to_one', is_deleted: false } }],
+      where: { user_id: targetUserId, chat_id: chatIds },
+      include: [
+        {
+          model: Chat,
+          as: 'chat',
+          where: { chat_type: 'one_to_one', is_deleted: false },
+          required: true,
+        },
+      ],
     });
 
-    if (targetParticipation) return { chat: targetParticipation.chat, created: false };
+    if (targetParticipation?.chat) {
+      const mine = myByChatId.get(Number(targetParticipation.chat.id));
+      if (mine?.is_deleted) {
+        await ChatParticipant.update(
+          {
+            is_deleted: false,
+            is_active: true,
+            deletedRemarks: null,
+            unread_count: 0,
+            is_pinned: false,
+            updated_by: userId,
+            updatedAt: new Date(),
+          },
+          { where: { id: mine.id } },
+        );
+      }
+      if (targetParticipation.is_deleted) {
+        await targetParticipation.update({
+          is_deleted: false,
+          is_active: true,
+          deletedRemarks: null,
+          updated_by: userId,
+          updatedAt: new Date(),
+        });
+      }
+      return {
+        chat: await hydrateOneToOneChat(targetParticipation.chat, targetUserId),
+        created: false,
+      };
+    }
   }
 
   // Create new one_to_one chat inside a transaction
-  return await sequelize.transaction(async (t) => {
+  const createdChat = await sequelize.transaction(async (t) => {
     const chat = await Chat.create(
       { chat_type: 'one_to_one', created_by },
       { transaction: t }
@@ -269,8 +395,13 @@ export const getOrCreateOneToOneChat = async ({ userId, targetUserId, created_by
       ],
       { transaction: t }
     );
-    return { chat, created: true };
+    return chat;
   });
+
+  return {
+    chat: await hydrateOneToOneChat(createdChat, targetUserId),
+    created: true,
+  };
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -326,7 +457,122 @@ export const pinChat = async ({ chatId, userId, is_pinned }) => {
 // 6. Upload Attachment (Multipart → local storage, returns url + metadata)
 //    In production swap fs/path logic with Cloudinary / AWS S3 SDK calls.
 // ─────────────────────────────────────────────────────────────────────────────
-export const saveUploadedAttachment = (file) => {
+/**
+ * Best-effort zero-dependency audio duration extractor for MP4/M4A voice notes.
+ * Reads `moov -> mvhd/mdhd` and sums fragmented `moof -> traf -> trun` sample
+ * durations (required for Chrome Web MediaRecorder fMP4 recordings where `mvhd`
+ * duration is 0).
+ */
+export const extractAudioDurationMs = (filePath, mimeType = '') => {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    const ext = path.extname(filePath).toLowerCase();
+    const isMp4Audio =
+      ext === '.m4a' ||
+      mimeType.includes('mp4') ||
+      mimeType.includes('m4a') ||
+      mimeType.includes('aac');
+    if (!isMp4Audio) return null;
+
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size > 30 * 1024 * 1024) return null;
+    const buf = fs.readFileSync(filePath);
+
+    let mvhdMs = 0;
+    const mvhdIdx = buf.indexOf('mvhd');
+    if (mvhdIdx !== -1 && mvhdIdx + 28 < buf.length) {
+      const version = buf[mvhdIdx + 4];
+      const ts = version === 1 && mvhdIdx + 36 < buf.length
+        ? buf.readUInt32BE(mvhdIdx + 24)
+        : buf.readUInt32BE(mvhdIdx + 16);
+      const dur = version === 1 && mvhdIdx + 36 < buf.length
+        ? Number(buf.readBigUInt64BE(mvhdIdx + 28))
+        : buf.readUInt32BE(mvhdIdx + 20);
+      if (ts > 0 && dur > 0) {
+        mvhdMs = Math.round((dur / ts) * 1000);
+      }
+    }
+
+    let mdTimescale = 48000;
+    let mdhdMs = 0;
+    const mdhdIdx = buf.indexOf('mdhd');
+    if (mdhdIdx !== -1 && mdhdIdx + 28 < buf.length) {
+      const mdVer = buf[mdhdIdx + 4];
+      const ts = mdVer === 1 && mdhdIdx + 36 < buf.length
+        ? buf.readUInt32BE(mdhdIdx + 24)
+        : buf.readUInt32BE(mdhdIdx + 16);
+      const dur = mdVer === 1 && mdhdIdx + 36 < buf.length
+        ? Number(buf.readBigUInt64BE(mdhdIdx + 28))
+        : buf.readUInt32BE(mdhdIdx + 20);
+      if (ts > 0) mdTimescale = ts;
+      if (ts > 0 && dur > 0) mdhdMs = Math.round((dur / ts) * 1000);
+    }
+
+    // Sum fragmented MP4 moof -> trun sample durations when present
+    let fragmentDur = 0;
+    let off = 0;
+    while (off + 8 <= buf.length) {
+      let boxSize = buf.readUInt32BE(off);
+      const boxType = buf.subarray(off + 4, off + 8).toString('latin1');
+      if (boxSize === 0) boxSize = buf.length - off;
+      if (boxSize < 8 || off + boxSize > buf.length) break;
+
+      if (boxType === 'moof') {
+        const boxEnd = off + boxSize;
+        const tfhdIdx = buf.indexOf('tfhd', off);
+        let defaultSampleDuration = 1024;
+        if (tfhdIdx !== -1 && tfhdIdx + 12 < boxEnd) {
+          const tfhdFlags = buf.readUInt32BE(tfhdIdx + 4) & 0xffffff;
+          let tp = tfhdIdx + 12;
+          if (tfhdFlags & 0x0001) tp += 8; // base_data_offset
+          if (tfhdFlags & 0x0002) tp += 4; // sample_description_index
+          if ((tfhdFlags & 0x0008) && tp + 4 <= boxEnd) {
+            defaultSampleDuration = buf.readUInt32BE(tp);
+          }
+        }
+        let searchFrom = off + 8;
+        while (searchFrom < boxEnd) {
+          const trunIdx = buf.indexOf('trun', searchFrom);
+          if (trunIdx === -1 || trunIdx + 12 > boxEnd) break;
+          const trunFlags = buf.readUInt32BE(trunIdx + 4) & 0xffffff;
+          const sampleCount = buf.readUInt32BE(trunIdx + 8);
+          let p = trunIdx + 12;
+          if (trunFlags & 0x0001) p += 4;
+          if (trunFlags & 0x0004) p += 4;
+          const hasSampleDur = (trunFlags & 0x0100) !== 0;
+          const hasSampleSize = (trunFlags & 0x0200) !== 0;
+          const hasSampleFlags = (trunFlags & 0x0400) !== 0;
+          const hasCompOffset = (trunFlags & 0x0800) !== 0;
+          for (let i = 0; i < sampleCount; i++) {
+            let sDur = defaultSampleDuration;
+            if (hasSampleDur) {
+              if (p + 4 > boxEnd) break;
+              sDur = buf.readUInt32BE(p);
+              p += 4;
+            }
+            if (hasSampleSize) p += 4;
+            if (hasSampleFlags) p += 4;
+            if (hasCompOffset) p += 4;
+            fragmentDur += sDur;
+          }
+          searchFrom = Math.max(p, trunIdx + 12);
+        }
+      }
+      off += boxSize;
+    }
+
+    const fragmentMs = fragmentDur > 0 && mdTimescale > 0
+      ? Math.round((fragmentDur / mdTimescale) * 1000)
+      : 0;
+
+    const bestMs = Math.max(mvhdMs, fragmentMs, mdhdMs);
+    return bestMs >= 200 ? bestMs : null;
+  } catch {
+    return null;
+  }
+};
+
+export const saveUploadedAttachment = (file, clientDurationMs = null) => {
   if (!file) throw new Error('No file uploaded');
 
   const ext      = path.extname(file.originalname).toLowerCase();
@@ -343,6 +589,15 @@ export const saveUploadedAttachment = (file) => {
   // Ensure media_url is canonical live URL (https://api.smartgali.com/uploads/...)
   const media_url = normalizeMediaUrl(`/uploads/${file.filename}`);
 
+  const parsedClientDurationMs = Number(clientDurationMs);
+  const extractedMs = message_type === 'audio'
+    ? extractAudioDurationMs(file.path, mimeType)
+    : null;
+  const resolvedDurationMs =
+    Number.isFinite(parsedClientDurationMs) && parsedClientDurationMs > 0
+      ? Math.round(parsedClientDurationMs)
+      : extractedMs;
+
   const media_metadata = {
     file_name:     file.originalname,
     mime_type:     mimeType,
@@ -353,11 +608,130 @@ export const saveUploadedAttachment = (file) => {
     // Legacy aliases remain during the mobile-client transition.
     original_name: file.originalname,
     file_size:     file.size,
-    // duration / dimensions are available only after server-side processing
-    // (e.g., ffprobe for video/audio, sharp for images)
+    ...(resolvedDurationMs != null
+      ? {
+          duration_ms: resolvedDurationMs,
+          duration: Number((resolvedDurationMs / 1000).toFixed(2)),
+        }
+      : {}),
   };
 
   return { media_url, media_metadata, message_type };
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 7. Clear / Delete Chats FOR CURRENT USER ONLY (WhatsApp-style per-user)
+// ─────────────────────────────────────────────────────────────────────────────
+export const clearChatForUser = async ({ chatId, userId }) => {
+  const numericChatId = Number(chatId);
+  const participant = await ChatParticipant.findOne({
+    where: { chat_id: numericChatId, user_id: userId, is_deleted: false },
+  });
+  if (!participant) {
+    throw Object.assign(new Error('You are not a participant of this chat'), { statusCode: 403 });
+  }
+
+  let clearedCount = 0;
+  await sequelize.transaction(async (transaction) => {
+    const msgs = await Message.findAll({
+      where: { chat_id: numericChatId, is_deleted: false },
+      attributes: ['id'],
+      raw: true,
+      transaction,
+    });
+    if (msgs.length > 0) {
+      clearedCount = msgs.length;
+      await MessageDeletion.bulkCreate(
+        msgs.map((m) => ({
+          message_id: m.id,
+          user_id: userId,
+          deleted_at: new Date(),
+        })),
+        { ignoreDuplicates: true, transaction },
+      );
+    }
+    await participant.update(
+      { unread_count: 0, updated_by: userId, updatedAt: new Date() },
+      { transaction },
+    );
+  });
+
+  try {
+    getIO().to(`user:${userId}`).emit('chat:cleared', {
+      chatId: numericChatId,
+      scope: 'for_me',
+    });
+  } catch (_) {}
+
+  return { chatId: numericChatId, clearedCount };
+};
+
+export const deleteChatsForUser = async ({ chatIds, userId }) => {
+  const uniqueIds = [...new Set(
+    (Array.isArray(chatIds) ? chatIds : [])
+      .map((id) => Number(id))
+      .filter((id) => Number.isFinite(id) && id > 0),
+  )];
+  if (uniqueIds.length === 0) {
+    throw Object.assign(new Error('Provide at least one chat ID to delete'), { statusCode: 400 });
+  }
+
+  const deletedChatIds = [];
+  await sequelize.transaction(async (transaction) => {
+    const participations = await ChatParticipant.findAll({
+      where: { chat_id: uniqueIds, user_id: userId, is_deleted: false },
+      transaction,
+    });
+    if (participations.length === 0) return;
+
+    const validChatIds = participations.map((p) => Number(p.chat_id));
+    deletedChatIds.push(...validChatIds);
+
+    // Hide all messages up to this point for the deleting user so reopening the
+    // conversation later starts clean while the other participant's history stays intact.
+    const msgs = await Message.findAll({
+      where: { chat_id: validChatIds, is_deleted: false },
+      attributes: ['id'],
+      raw: true,
+      transaction,
+    });
+    if (msgs.length > 0) {
+      await MessageDeletion.bulkCreate(
+        msgs.map((m) => ({
+          message_id: m.id,
+          user_id: userId,
+          deleted_at: new Date(),
+        })),
+        { ignoreDuplicates: true, transaction },
+      );
+    }
+
+    await ChatParticipant.update(
+      {
+        is_deleted: true,
+        is_active: false,
+        unread_count: 0,
+        is_pinned: false,
+        deletedRemarks: 'Deleted by participant',
+        updated_by: userId,
+        updatedAt: new Date(),
+      },
+      { where: { id: participations.map((p) => p.id) }, transaction },
+    );
+  });
+
+  if (deletedChatIds.length === 0) {
+    throw Object.assign(new Error('No matching active chats found to delete'), { statusCode: 404 });
+  }
+
+  try {
+    getIO().to(`user:${userId}`).emit('chat:deleted', {
+      chatIds: deletedChatIds,
+      scope: 'for_me',
+    });
+  } catch (_) {}
+
+  return { deletedChatIds, count: deletedChatIds.length };
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

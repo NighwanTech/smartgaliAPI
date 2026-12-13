@@ -1,7 +1,12 @@
 import SocietyMember from '../society_member/society_member.model.js';
 import SocietyProfile from '../society_profile/society_profile.model.js';
 import { calculateAuthoritativeServicePrice } from '../service_listing/service_pricing.service.js';
-import { resolveServiceDurationConfig, parseTimeSlotInterval } from './service_duration.service.js';
+import {
+  resolveServiceDurationConfig,
+  parseTimeSlotInterval,
+  ensureServiceListingSlotSchemaReady,
+  validateBookingSlotEligibility,
+} from './service_duration.service.js';
 import { validateCustomerCoverageEligibility } from './service_coverage.service.js';
 import { Op } from 'sequelize';
 import sequelize from '../../config/db.js';
@@ -10,6 +15,7 @@ import ServiceBookingTimeline from './service_booking_timeline.model.js';
 import ServiceListing from '../service_listing/service_listing.model.js';
 import ServiceProviderProfile from '../service_provider_profile/service_provider_profile.model.js';
 import User from '../user/user.model.js';
+import UserProfile from '../userProfile/userProfile.model.js';
 import UserAddress from '../profile/user_address.model.js';
 import { emitNotification } from '../notification/notification.service.js';
 import { getIO } from '../../socket.js';
@@ -28,6 +34,7 @@ import * as razorpayService from './razorpay.service.js';
  * Creates a new booking with concurrency protection and doorstep safety PIN.
  */
 export const createBooking = async (bookingData, actorUser) => {
+  await ensureServiceListingSlotSchemaReady();
   const actorId = actorUser?.id || actorUser?.userId;
 
   // Execute inside a database transaction to prevent race conditions & double-booking
@@ -63,6 +70,16 @@ export const createBooking = async (bookingData, actorUser) => {
       const err = new Error('Service listing does not have an assigned provider');
       err.statusCode = 400;
       throw err;
+    }
+
+    // Lock parent provider profile row to serialize concurrent slot allocations
+    const lockedProvider = await ServiceProviderProfile.findOne({
+      where: { id: providerId, is_deleted: false },
+      transaction: t,
+      lock: t.LOCK.UPDATE,
+    });
+    if (lockedProvider) {
+      listing.provider = Object.assign(listing.provider || {}, lockedProvider.toJSON ? lockedProvider.toJSON() : lockedProvider);
     }
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -259,53 +276,22 @@ export const createBooking = async (bookingData, actorUser) => {
       throw err;
     }
 
-    // Resolve authoritative Step 3 Duration, Buffer, Execution & Capacity configuration
+    // Resolve authoritative Duration, Buffer, Execution & Capacity configuration
     const durationConfig = await resolveServiceDurationConfig(listing);
-    const bookingInterval = parseTimeSlotInterval(
-      bookingData.scheduled_at,
-      bookingData.time_slot,
-      durationConfig.totalOccupancyMinutes
-    );
-
-    const scheduledDateStart = new Date(bookingInterval.start || bookingData.scheduled_at);
-    const occupiedUntilDate = new Date(bookingInterval.occupiedUntil || (scheduledDateStart.getTime() + durationConfig.totalOccupancyMinutes * 60000));
-
-    // Determine effective booking capacity: service listing configuration takes priority, then provider profile fallback
-    const effectiveCapacity = durationConfig.capacity || listing.provider?.availability?.maxConcurrentBookings || 1;
-
-    // Check concurrency & interval overlap:
-    // Existing active bookings overlap with new interval if:
-    // (existing.scheduled_at < new.occupied_until) AND (existing.occupied_until > new.scheduled_at)
-    // Or if exact same time_slot string on same scheduled_at date
-    const existingActiveBookings = await ServiceBooking.findAll({
-      where: {
-        provider_id: providerId,
-        status: { [Op.in]: ['requested', 'pending', 'accepted', 'confirmed', 'scheduled', 'on_the_way', 'started', 'in_progress'] },
-        is_deleted: false,
-        [Op.or]: [
-          {
-            // Exact same date & time slot
-            scheduled_at: bookingData.scheduled_at,
-            time_slot: bookingData.time_slot,
-          },
-          {
-            // Interval overlap check where occupied_until exists
-            [Op.and]: [
-              { scheduled_at: { [Op.lt]: occupiedUntilDate } },
-              { occupied_until: { [Op.gt]: scheduledDateStart } },
-            ],
-          },
-        ],
-      },
+    const slotValidation = await validateBookingSlotEligibility({
+      listing,
+      providerProfile: lockedProvider || listing.provider,
+      scheduledAt: bookingData.scheduled_at,
+      timeSlot: bookingData.time_slot,
+      durationConfig,
+      isEmergency,
+      excludeBookingId: null,
+      enforceScheduleWindow: true,
       transaction: t,
-      lock: t.LOCK.UPDATE,
     });
-
-    if (existingActiveBookings.length >= effectiveCapacity) {
-      const err = new Error('This time slot is no longer available due to existing booking occupancy. Please choose another time slot.');
-      err.statusCode = 409;
-      throw err;
-    }
+    const scheduledDateStart = slotValidation.scheduledStart;
+    const occupiedUntilDate = slotValidation.occupiedUntil;
+    const normalizedBookedTimeSlot = slotValidation.normalizedTimeSlot || bookingData.time_slot;
 
     // Generate secure 4-digit doorstep PIN and unique reference
     const doorstepPin = String(Math.floor(1000 + Math.random() * 9000));
@@ -384,7 +370,7 @@ export const createBooking = async (bookingData, actorUser) => {
       booking_reference: bookingReference,
       scheduled_at: scheduledDateStart,
       occupied_until: occupiedUntilDate,
-      time_slot: bookingData.time_slot,
+      time_slot: normalizedBookedTimeSlot,
       service_address: effectiveServiceAddress,
       society_id: authoritativeSocietyId || null,
       latitude: effectiveLatitude,
@@ -534,6 +520,20 @@ export const createBooking = async (bookingData, actorUser) => {
   });
 };
 
+const buildBookingUserInclude = () => ({
+  model: User,
+  as: 'user',
+  attributes: ['userId', 'userName', 'phone', 'email'],
+  include: [
+    {
+      model: UserProfile,
+      as: 'profile',
+      attributes: ['fullName', 'avatarUrl'],
+      required: false,
+    },
+  ],
+});
+
 export const getBookingById = async (id, { transaction } = {}) => {
   return await ServiceBooking.findOne({
     ...(transaction ? { transaction } : {}),
@@ -546,16 +546,16 @@ export const getBookingById = async (id, { transaction } = {}) => {
           {
             model: ServiceProviderProfile,
             as: 'provider',
-            include: [{ model: User, as: 'user', attributes: ['userId', 'userName', 'phone', 'email'] }],
+            include: [buildBookingUserInclude()],
           },
         ],
       },
       {
         model: ServiceProviderProfile,
         as: 'provider',
-        include: [{ model: User, as: 'user', attributes: ['userId', 'userName', 'phone', 'email'] }],
+        include: [buildBookingUserInclude()],
       },
-      { model: User, as: 'user', attributes: ['userId', 'userName', 'phone', 'email'] },
+      buildBookingUserInclude(),
       { model: ServiceBookingTimeline, as: 'timelines' },
     ],
     order: [[{ model: ServiceBookingTimeline, as: 'timelines' }, 'created_at', 'ASC']],
@@ -587,18 +587,22 @@ export const getMyResidentBookings = async (userId, statusFilter) => {
           {
             model: ServiceProviderProfile,
             as: 'provider',
-            include: [{ model: User, as: 'user', attributes: ['userId', 'userName', 'phone'] }],
+            include: [buildBookingUserInclude()],
           },
         ],
       },
       {
         model: ServiceProviderProfile,
         as: 'provider',
-        include: [{ model: User, as: 'user', attributes: ['userId', 'userName', 'phone'] }],
+        include: [buildBookingUserInclude()],
       },
-      { model: User, as: 'user', attributes: ['userId', 'userName', 'phone'] },
+      buildBookingUserInclude(),
+      { model: ServiceBookingTimeline, as: 'timelines' },
     ],
-    order: [['created_at', 'DESC']],
+    order: [
+      ['created_at', 'DESC'],
+      [{ model: ServiceBookingTimeline, as: 'timelines' }, 'created_at', 'ASC'],
+    ],
   });
 };
 
@@ -644,16 +648,16 @@ export const getProviderBookings = async (userId, { statusFilter, isRequestsOnly
           {
             model: ServiceProviderProfile,
             as: 'provider',
-            include: [{ model: User, as: 'user', attributes: ['userId', 'userName', 'phone', 'email'] }],
+            include: [buildBookingUserInclude()],
           },
         ],
       },
       {
         model: ServiceProviderProfile,
         as: 'provider',
-        include: [{ model: User, as: 'user', attributes: ['userId', 'userName', 'phone', 'email'] }],
+        include: [buildBookingUserInclude()],
       },
-      { model: User, as: 'user', attributes: ['userId', 'userName', 'phone', 'email'] },
+      buildBookingUserInclude(),
       { model: ServiceBookingTimeline, as: 'timelines' },
     ],
     order: [['created_at', 'DESC'], ['id', 'DESC']],
@@ -686,6 +690,7 @@ export const getAdminAllBookings = async ({ page = 1, limit = 50, status } = {})
  * Authoritative Booking State Machine Transition Engine
  */
 export const transitionBooking = async (id, action, params = {}, actorUser) => {
+  await ensureServiceListingSlotSchemaReady();
   const actorId = actorUser?.id || actorUser?.userId;
   const isAdmin = isGlobalAdminUser(actorUser);
 
@@ -710,6 +715,52 @@ export const transitionBooking = async (id, action, params = {}, actorUser) => {
 
   switch (action) {
     case 'accept': {
+      if (currentStatus === 'reschedule_requested') {
+        if (!isResidentOwner && !isAdmin && !isProviderOwner) {
+          const err = new Error('Forbidden: You are not authorized to confirm this proposed reschedule');
+          err.statusCode = 403;
+          throw err;
+        }
+        const proposedDate = booking.proposed_reschedule_date || booking.scheduled_at;
+        const proposedSlot = booking.proposed_reschedule_slot || booking.time_slot;
+        await sequelize.transaction(async (t) => {
+          const lockedProvider = booking.provider_id
+            ? await ServiceProviderProfile.findOne({ where: { id: booking.provider_id, is_deleted: false }, transaction: t, lock: t.LOCK.UPDATE })
+            : booking.provider;
+          const durationConfig = await resolveServiceDurationConfig(booking.listing || booking.listing_id);
+          const slotValidation = await validateBookingSlotEligibility({
+            listing: booking.listing,
+            providerProfile: lockedProvider || booking.provider,
+            scheduledAt: proposedDate,
+            timeSlot: proposedSlot,
+            durationConfig,
+            excludeBookingId: booking.id,
+            enforceScheduleWindow: true,
+            transaction: t,
+          });
+          params._computed_scheduled_start = slotValidation.scheduledStart;
+          params._computed_occupied_until = slotValidation.occupiedUntil;
+          params._computed_time_slot = slotValidation.normalizedTimeSlot || proposedSlot;
+          await booking.update(
+            {
+              status: 'scheduled',
+              scheduled_at: slotValidation.scheduledStart,
+              occupied_until: slotValidation.occupiedUntil,
+              time_slot: params._computed_time_slot,
+              proposed_reschedule_date: null,
+              proposed_reschedule_slot: null,
+              proposed_reschedule_reason: null,
+              updated_by: actorId,
+              updatedAt: new Date(),
+            },
+            { transaction: t },
+          );
+        });
+        nextStatus = 'scheduled';
+        timelineNote = `Proposed reschedule (${params._computed_time_slot}) confirmed by ${actorRole}.`;
+        break;
+      }
+
       if (!isProviderOwner && !isAdmin) {
         const err = new Error('Forbidden: Only the assigned service provider can accept booking requests');
         err.statusCode = 403;
@@ -741,54 +792,94 @@ export const transitionBooking = async (id, action, params = {}, actorUser) => {
       break;
     }
 
-    case 'schedule': {
+    case 'propose_reschedule': {
       if (!isProviderOwner && !isAdmin) {
-        const err = new Error('Forbidden: Only the assigned service provider can schedule this service');
+        const err = new Error('Forbidden: Only the assigned service provider can propose a reschedule');
         err.statusCode = 403;
         throw err;
       }
-
-      // Revalidate Duration & Buffer Occupancy for Rescheduling / Scheduling
-      const newScheduledAt = params.scheduled_at || booking.scheduled_at;
-      const newTimeSlot = params.time_slot || booking.time_slot;
+      if (!['requested', 'pending', 'accepted', 'confirmed', 'scheduled'].includes(currentStatus)) {
+        const err = new Error(`Cannot propose reschedule from status '${currentStatus}'`);
+        err.statusCode = 400;
+        throw err;
+      }
+      const proposedDate = params.scheduled_at || booking.scheduled_at;
+      const proposedSlot = params.time_slot || booking.time_slot;
+      const reasonText = (params.reason || params.notes || '').toString().trim() || 'Provider requested schedule adjustment';
       const durationConfig = await resolveServiceDurationConfig(booking.listing || booking.listing_id);
-      const bookingInterval = parseTimeSlotInterval(newScheduledAt, newTimeSlot, durationConfig.totalOccupancyMinutes);
-      const scheduledDateStart = new Date(bookingInterval.start || newScheduledAt);
-      const occupiedUntilDate = new Date(bookingInterval.occupiedUntil || (scheduledDateStart.getTime() + durationConfig.totalOccupancyMinutes * 60000));
-      const effectiveCapacity = durationConfig.capacity || booking.provider?.availability?.maxConcurrentBookings || 1;
-
-      // Check for overlapping bookings (excluding current booking)
-      const conflictingBookings = await ServiceBooking.findAll({
-        where: {
-          id: { [Op.ne]: booking.id },
-          provider_id: booking.provider_id,
-          status: { [Op.in]: ['requested', 'pending', 'accepted', 'confirmed', 'scheduled', 'on_the_way', 'started', 'in_progress'] },
-          is_deleted: false,
-          [Op.or]: [
-            {
-              scheduled_at: newScheduledAt,
-              time_slot: newTimeSlot,
-            },
-            {
-              [Op.and]: [
-                { scheduled_at: { [Op.lt]: occupiedUntilDate } },
-                { occupied_until: { [Op.gt]: scheduledDateStart } },
-              ],
-            },
-          ],
-        },
+      const slotValidation = await validateBookingSlotEligibility({
+        listing: booking.listing,
+        providerProfile: booking.provider,
+        scheduledAt: proposedDate,
+        timeSlot: proposedSlot,
+        durationConfig,
+        excludeBookingId: booking.id,
+        enforceScheduleWindow: true,
       });
+      params._proposed_date = slotValidation.scheduledStart;
+      params._proposed_slot = slotValidation.normalizedTimeSlot || proposedSlot;
+      params._proposed_reason = reasonText;
+      nextStatus = 'reschedule_requested';
+      timelineNote = `Provider proposed reschedule to ${slotValidation.ymd} (${params._proposed_slot}). Reason: ${reasonText}`;
+      break;
+    }
 
-      if (conflictingBookings.length >= effectiveCapacity) {
-        const err = new Error('The requested reschedule time slot is no longer available due to existing booking occupancy.');
-        err.statusCode = 409;
+    case 'schedule': {
+      if (!isResidentOwner && !isProviderOwner && !isAdmin) {
+        const err = new Error('Forbidden: You are not authorized to schedule or reschedule this booking');
+        err.statusCode = 403;
+        throw err;
+      }
+      if (!['requested', 'pending', 'accepted', 'confirmed', 'scheduled', 'reschedule_requested'].includes(currentStatus)) {
+        const err = new Error(`Cannot reschedule booking once status is '${currentStatus}'`);
+        err.statusCode = 400;
         throw err;
       }
 
-      params._computed_scheduled_start = scheduledDateStart;
-      params._computed_occupied_until = occupiedUntilDate;
+      const isModifyingSlot = Boolean(params.scheduled_at || params.time_slot);
+      const newScheduledAt = params.scheduled_at || booking.scheduled_at;
+      const newTimeSlot = params.time_slot || booking.time_slot;
+
+      await sequelize.transaction(async (t) => {
+        const lockedProvider = booking.provider_id
+          ? await ServiceProviderProfile.findOne({ where: { id: booking.provider_id, is_deleted: false }, transaction: t, lock: t.LOCK.UPDATE })
+          : booking.provider;
+        const durationConfig = await resolveServiceDurationConfig(booking.listing || booking.listing_id);
+        const slotValidation = await validateBookingSlotEligibility({
+          listing: booking.listing,
+          providerProfile: lockedProvider || booking.provider,
+          scheduledAt: newScheduledAt,
+          timeSlot: newTimeSlot,
+          durationConfig,
+          excludeBookingId: booking.id,
+          enforceScheduleWindow: isResidentOwner && !isProviderOwner && !isAdmin ? true : isModifyingSlot,
+          transaction: t,
+        });
+
+        params._computed_scheduled_start = slotValidation.scheduledStart;
+        params._computed_occupied_until = slotValidation.occupiedUntil;
+        params._computed_time_slot = slotValidation.normalizedTimeSlot || newTimeSlot;
+        params._computed_ymd = slotValidation.ymd;
+
+        await booking.update(
+          {
+            status: 'scheduled',
+            scheduled_at: slotValidation.scheduledStart,
+            occupied_until: slotValidation.occupiedUntil,
+            time_slot: params._computed_time_slot,
+            proposed_reschedule_date: null,
+            proposed_reschedule_slot: null,
+            proposed_reschedule_reason: null,
+            updated_by: actorId,
+            updatedAt: new Date(),
+          },
+          { transaction: t },
+        );
+      });
+
+      const customReason = (params.reason || params.notes || '').toString().trim();
       nextStatus = 'scheduled';
-      timelineNote = `Service scheduled for ${newScheduledAt} (${newTimeSlot}). Total occupancy: ${durationConfig.totalOccupancyMinutes} mins.`;
+      timelineNote = `Service scheduled for ${params._computed_ymd || newScheduledAt} (${params._computed_time_slot}) by ${actorRole}.${customReason ? ` Reason: ${customReason}` : ''}`;
       break;
     }
 
@@ -895,12 +986,23 @@ export const transitionBooking = async (id, action, params = {}, actorUser) => {
     updateFields.cancellation_reason = params.reason || params.cancellation_reason;
   }
   if (action === 'schedule') {
-    if (params.scheduled_at) updateFields.scheduled_at = params._computed_scheduled_start || params.scheduled_at;
-    if (params.time_slot) updateFields.time_slot = params.time_slot;
+    if (params._computed_scheduled_start || params.scheduled_at) {
+      updateFields.scheduled_at = params._computed_scheduled_start || params.scheduled_at;
+    }
+    if (params._computed_time_slot || params.time_slot) {
+      updateFields.time_slot = params._computed_time_slot || params.time_slot;
+    }
     if (params._computed_occupied_until) updateFields.occupied_until = params._computed_occupied_until;
   }
+  if (action === 'propose_reschedule') {
+    updateFields.proposed_reschedule_date = params._proposed_date;
+    updateFields.proposed_reschedule_slot = params._proposed_slot;
+    updateFields.proposed_reschedule_reason = params._proposed_reason;
+  }
 
-  await booking.update(updateFields);
+  if (action !== 'schedule' && !(action === 'accept' && currentStatus === 'reschedule_requested')) {
+    await booking.update(updateFields);
+  }
 
   // If completed, increment provider completed_jobs_count
   if (nextStatus === 'completed' && booking.provider_id) {

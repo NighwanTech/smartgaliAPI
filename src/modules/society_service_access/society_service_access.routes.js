@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import societyServiceAccessController from './society_service_access.controller.js';
-import { authenticate } from '../../middleware/auth.middleware.js';
+import { authenticate, requireProviderOrAdmin } from '../../middleware/auth.middleware.js';
 import { requireSocietyRole } from '../../middleware/societyAuth.middleware.js';
 import { validateBody, validateQuery } from '../../middleware/validation.middleware.js';
 import {
@@ -16,6 +16,7 @@ const router = Router();
 router.post(
   '/',
   authenticate,
+  requireProviderOrAdmin,
   validateBody(requestAccessSchema),
   societyServiceAccessController.requestAccess
 );
@@ -23,6 +24,7 @@ router.post(
 router.get(
   '/provider',
   authenticate,
+  requireProviderOrAdmin,
   validateQuery(queryAccessSchema),
   societyServiceAccessController.getProviderRequests
 );

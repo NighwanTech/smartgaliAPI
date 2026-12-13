@@ -60,15 +60,15 @@ export const parseLocationQuery = (query = {}) => {
 
   const hasLocationFilter = Boolean(
     (latitude !== null && longitude !== null) ||
-      city_id ||
-      city_name ||
-      locality_id ||
-      locality_name ||
-      pincode_id ||
-      pincode ||
-      society_id ||
-      district_id ||
-      state_id
+    city_id ||
+    city_name ||
+    locality_id ||
+    locality_name ||
+    pincode_id ||
+    pincode ||
+    society_id ||
+    district_id ||
+    state_id
   );
 
   return {
@@ -286,6 +286,39 @@ export const normalizeCoverageAreas = async (rawAreas = [], profileDefaults = {}
   return normalizedList;
 };
 
+let coverageRadiusSchemaPromise = null;
+
+/**
+ * Ensures MySQL DECIMAL(10,2) precision for unrestricted custom km radius values (>9999.99 km).
+ * Safe no-op in mocked or SQLite unit test environments.
+ */
+export const ensureCoverageRadiusSchemaReady = async () => {
+  if (!coverageRadiusSchemaPromise) {
+    coverageRadiusSchemaPromise = (async () => {
+      try {
+        if (sequelize.getDialect && sequelize.getDialect() !== 'mysql') return;
+        const targets = [
+          ['business_profiles', 'default_radius_km', 'DECIMAL(10,2) NOT NULL DEFAULT 10.00'],
+          ['business_coverage_areas', 'resolved_radius_km', 'DECIMAL(10,2) NULL DEFAULT 10.00'],
+          ['service_coverage_areas', 'resolved_radius_km', 'DECIMAL(10,2) NULL'],
+        ];
+        for (const [table, col, colDef] of targets) {
+          try {
+            const [cols] = await sequelize.query(`SHOW COLUMNS FROM ${table} LIKE '${col}'`);
+            const colType = String(cols?.[0]?.Type || '').toLowerCase();
+            if (colType.includes('decimal(6,')) {
+              await sequelize.query(`ALTER TABLE ${table} MODIFY COLUMN ${col} ${colDef}`);
+            }
+          } catch (_) {
+            // Skip silently if table isn't created yet or running in mock DB
+          }
+        }
+      } catch (_) { }
+    })();
+  }
+  return coverageRadiusSchemaPromise;
+};
+
 /**
  * Transactionally replace coverage areas and auto-create Society Access requests when needed.
  */
@@ -294,6 +327,7 @@ export const upsertBusinessCoverageAreas = async (
   coverageAreas = [],
   { profileDefaults = {}, actorUserId = null, transaction = null } = {}
 ) => {
+  await ensureCoverageRadiusSchemaReady();
   const execInTx = async (t) => {
     const normalized = await normalizeCoverageAreas(coverageAreas, profileDefaults);
 
@@ -633,25 +667,25 @@ export const evaluateBusinessMatch = (businessPlain, areas = [], accesses = [], 
     activeAreas.length > 0
       ? activeAreas.filter((a) => a.coverage_scope !== 'SOCIETY')
       : [
-          {
-            coverage_scope: businessPlain.coverage_scope || 'PUBLIC',
-            coverage_method:
-              shopLat !== null && shopLng !== null
-                ? 'RADIUS'
-                : businessPlain.locality_id || businessPlain.locality_name
-                    ? 'LOCALITY'
-                    : 'CITY',
-            city_id: businessPlain.city_id,
-            city_name: businessPlain.city_name,
-            locality_id: businessPlain.locality_id,
-            locality_name: businessPlain.locality_name,
-            pincode_id: businessPlain.pincode_id,
-            pincode: businessPlain.pincode,
-            origin_latitude: shopLat,
-            origin_longitude: shopLng,
-            resolved_radius_km: Number(businessPlain.default_radius_km || 10),
-          },
-        ];
+        {
+          coverage_scope: businessPlain.coverage_scope || 'PUBLIC',
+          coverage_method:
+            shopLat !== null && shopLng !== null
+              ? 'RADIUS'
+              : businessPlain.locality_id || businessPlain.locality_name
+                ? 'LOCALITY'
+                : 'CITY',
+          city_id: businessPlain.city_id,
+          city_name: businessPlain.city_name,
+          locality_id: businessPlain.locality_id,
+          locality_name: businessPlain.locality_name,
+          pincode_id: businessPlain.pincode_id,
+          pincode: businessPlain.pincode,
+          origin_latitude: shopLat,
+          origin_longitude: shopLng,
+          resolved_radius_km: Number(businessPlain.default_radius_km || 10),
+        },
+      ];
 
   const defaultShopRadius = Number(businessPlain.default_radius_km || 10);
 
@@ -989,6 +1023,7 @@ export default {
   parseLocationQuery,
   resolveLocationNames,
   resolveCoordinatesContext,
+  ensureCoverageRadiusSchemaReady,
   normalizeCoverageAreas,
   upsertBusinessCoverageAreas,
   getBusinessCoverage,
@@ -998,4 +1033,3 @@ export default {
   evaluateBusinessMatch,
   checkProductDeliveryEligibility,
 };
-

@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import { successResponse, errorResponse } from '../../utils/response.js';
+import { normalizeAppRole, isGlobalAdminUser } from '../../middleware/auth.middleware.js';
 import User from '../user/user.model.js';
 import RefreshToken from '../auth/refresh_token.model.js';
 import env from '../../config/env.js';
@@ -390,8 +391,36 @@ export const completeProfileSetup = async (req, res, next) => {
       return errorResponse(res, 400, "Invalid or missing role.");
     }
 
-    // Step 1: Core User Update (UserProfile)
+    // Step 1: Core User Update (UserProfile) & Role Immutability Guard
+    const existingUser = await User.findByPk(userId, {
+      attributes: ['userId', 'userRole'],
+      transaction: t,
+    });
+    if (!existingUser) {
+      await t.rollback();
+      return errorResponse(res, 404, 'User not found.');
+    }
+
     let userProfile = await UserProfile.findOne({ where: { user_id: userId }, transaction: t });
+
+    if (isGlobalAdminUser(existingUser) || normalizeAppRole(existingUser.userRole) === 'staff') {
+      await t.rollback();
+      return errorResponse(res, 403, 'Administrator/staff roles cannot be reassigned through onboarding setup.');
+    }
+
+    if (
+      userProfile?.isProfileComplete &&
+      normalizeAppRole(existingUser.userRole) &&
+      normalizeAppRole(existingUser.userRole) !== normalizeAppRole(normalizedRole)
+    ) {
+      await t.rollback();
+      return errorResponse(
+        res,
+        403,
+        'Account role is locked after setup. Please sign in with an authorized account for another role.'
+      );
+    }
+
     if (!userProfile) {
       await UserProfile.create({
         user_id: userId,

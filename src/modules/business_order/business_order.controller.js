@@ -1,16 +1,13 @@
 import * as orderService from './business_order.service.js';
 import * as razorpayService from './razorpay.service.js';
 import BusinessProfile from '../business_profile/business_profile.model.js';
-import { isGlobalAdminUser } from '../../middleware/auth.middleware.js';
+import { isGlobalAdminUser, normalizeAppRole } from '../../middleware/auth.middleware.js';
 import { successResponse, errorResponse } from '../../utils/response.js';
 
 const verifyMerchantOrAdminAccess = async (businessId, reqUser) => {
   if (isGlobalAdminUser(reqUser)) return true;
   if (!reqUser?.id) return false;
-  if (Number(businessId) === 101) {
-    const demoBiz = await BusinessProfile.findOne({ where: { id: 101, is_deleted: false } });
-    if (demoBiz) return true;
-  }
+  if (normalizeAppRole(reqUser.userRole || reqUser.role) !== 'business') return false;
   const owned = await BusinessProfile.findOne({
     where: { id: businessId, userId: reqUser.id, is_deleted: false },
   });

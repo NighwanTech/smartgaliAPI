@@ -11,7 +11,7 @@ import User from '../modules/user/user.model.js';
 export const isSuperAdminUser = (user) => {
   if (!user) return false;
   const role = String(user.userRole || user.role || '').toLowerCase().trim();
-  return role === 'super_admin' || role === 'superadmin';
+  return role === 'super_admin' || role === 'superadmin' || role === 'super admin';
 };
 
 /**
@@ -21,7 +21,7 @@ export const isSuperAdminUser = (user) => {
 export const isGlobalAdminUser = (user) => {
   if (!user) return false;
   const role = String(user.userRole || user.role || '').toLowerCase().trim();
-  return role === 'super_admin' || role === 'superadmin' || role === 'admin';
+  return role === 'super_admin' || role === 'superadmin' || role === 'super admin' || role === 'admin';
 };
 
 /**
@@ -108,3 +108,56 @@ export const optionalAuthenticate = async (req, res, next) => {
   if (!req.headers.authorization) return next();
   return authenticate(req, res, next);
 };
+
+/**
+ * Canonical app-role normalization across legacy aliases.
+ */
+export const normalizeAppRole = (rawRole) => {
+  const role = String(rawRole || '').toLowerCase().trim();
+  if (!role) return '';
+  if (['super_admin', 'superadmin', 'super admin'].includes(role)) return 'super_admin';
+  if (role === 'admin' || role === 'marketplace_admin') return 'admin';
+  if (['provider', 'service_provider', 'service provider'].includes(role)) return 'provider';
+  if (['shopkeeper', 'business', 'business_owner', 'business owner'].includes(role)) return 'business';
+  if (['society_admin', 'society admin', 'society'].includes(role)) return 'society_admin';
+  if (['resident', 'user', 'member', 'customer', 'resident_business'].includes(role)) return 'resident';
+  if (role === 'guest') return 'guest';
+  if (role === 'staff') return 'staff';
+  return role;
+};
+
+/**
+ * Role-based access guard enforcing authoritative DB-backed userRole.
+ */
+export const requireRoles = (allowedRoles = [], deniedMessage = null) => {
+  const allowedSet = new Set(allowedRoles.map(normalizeAppRole));
+  return (req, res, next) => {
+    if (!req.user || !(req.user.id || req.user.userId)) {
+      return errorResponse(res, 401, 'Authentication required.');
+    }
+    const resolvedRole = normalizeAppRole(req.user.userRole || req.user.role);
+    if (resolvedRole && allowedSet.has(resolvedRole)) {
+      return next();
+    }
+    return errorResponse(
+      res,
+      403,
+      deniedMessage || 'Access denied: your account role is not permitted for this workspace.',
+    );
+  };
+};
+
+export const requireProviderOrAdmin = requireRoles(
+  ['provider', 'admin', 'super_admin'],
+  'Access denied: Service Provider account required.',
+);
+
+export const requireBusinessOwnerOrAdmin = requireRoles(
+  ['business', 'admin', 'super_admin'],
+  'Access denied: Business Owner account required.',
+);
+
+export const requireAuthenticatedNonGuest = requireRoles(
+  ['resident', 'provider', 'business', 'society_admin', 'admin', 'super_admin'],
+  'Access denied: registered account required.',
+);

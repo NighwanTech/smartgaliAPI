@@ -688,6 +688,7 @@ export const createProfile = async (profileData) => {
     }
   }
 
+  await businessCoverageService.ensureCoverageRadiusSchemaReady();
   const createdId = await sequelize.transaction(async (t) => {
     let profile;
     if (reusableStub) {
@@ -1356,6 +1357,7 @@ export const updateProfile = async (id, updateData) => {
   const explicitAreas = parseCoverageAreasInput(updateData);
   const actorId = mapped.updated_by || profile.userId || null;
 
+  await businessCoverageService.ensureCoverageRadiusSchemaReady();
   await sequelize.transaction(async (t) => {
     await profile.update(
       {
@@ -1441,6 +1443,7 @@ export const updateBusinessCoverage = async (businessId, payload = {}, actorUser
   const locUpdates = await normalizeProfileInput(payload, true);
   const explicitAreas = parseCoverageAreasInput(payload);
 
+  await businessCoverageService.ensureCoverageRadiusSchemaReady();
   await sequelize.transaction(async (t) => {
     if (Object.keys(locUpdates).length > 0) {
       await profile.update(
