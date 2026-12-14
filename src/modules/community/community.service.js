@@ -147,11 +147,14 @@ export const getAllCommunities = async ({
   search,
   category_id,
   is_private,
+  viewerUserId = null,
+  onlyDiscoverable = true,
   cursor,
   limit = 20,
   page = 1,
 }) => {
   const where = { is_deleted: false, status: 'active' };
+  const andConditions = [];
 
   if (category_id) {
     where.category_id = category_id;
@@ -159,6 +162,26 @@ export const getAllCommunities = async ({
 
   if (is_private !== undefined && is_private !== null) {
     where.is_private = Boolean(is_private);
+  } else if (onlyDiscoverable) {
+    if (viewerUserId) {
+      const myRows = await CommunityMember.findAll({
+        where: { user_id: viewerUserId, status: 'active', is_deleted: false },
+        attributes: ['community_id'],
+      });
+      const myIds = myRows.map((m) => Number(m.community_id)).filter(Boolean);
+      if (myIds.length > 0) {
+        andConditions.push({
+          [Op.or]: [
+            { is_private: false },
+            { communityId: { [Op.in]: myIds } },
+          ],
+        });
+      } else {
+        where.is_private = false;
+      }
+    } else {
+      where.is_private = false;
+    }
   }
 
   if (search && search.trim()) {
@@ -177,13 +200,18 @@ export const getAllCommunities = async ({
     }
 
     if (cursorData?.created_at && cursorData?.id) {
-      where[Op.or] = [
-        { created_at: { [Op.lt]: new Date(cursorData.created_at) } },
-        {
-          created_at: new Date(cursorData.created_at),
-          communityId: { [Op.lt]: Number(cursorData.id) },
-        },
-      ];
+      andConditions.push({
+        [Op.or]: [
+          { created_at: { [Op.lt]: new Date(cursorData.created_at) } },
+          {
+            created_at: new Date(cursorData.created_at),
+            communityId: { [Op.lt]: Number(cursorData.id) },
+          },
+        ],
+      });
+    }
+    if (andConditions.length > 0) {
+      where[Op.and] = andConditions;
     }
 
     const rows = await Community.findAll({
@@ -208,6 +236,9 @@ export const getAllCommunities = async ({
   }
 
   // Fallback offset-based pagination
+  if (andConditions.length > 0) {
+    where[Op.and] = andConditions;
+  }
   const safePage = Math.max(1, parseInt(page, 10) || 1);
   const offset = (safePage - 1) * safeLimit;
 
@@ -288,6 +319,7 @@ export const getSuggestedCommunities = async (userId, {
   const where = {
     is_deleted: false,
     status: 'active',
+    is_private: false,
   };
 
   if (joinedIds.length > 0) {

@@ -871,6 +871,108 @@ export const checkProductDeliveryEligibility = (productPlain, shopEval, queryLoc
  * Resolve arbitrary dropped map pin coordinates (lat, lng) into nearest Location Master
  * locality/city/pincode context and nearby societies.
  */
+const MAX_LOCALITY_SNAP_KM = 3.5;
+const MAX_CITY_SNAP_KM = 35.0;
+const GEO_CELL_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const GEO_CELL_CACHE_MAX = 500;
+const geoCellCache = new Map();
+
+const isRunningUnderNodeTest = () =>
+  process.env.NODE_ENV === 'test' ||
+  process.execArgv.includes('--test') ||
+  process.argv.some((a) => String(a).endsWith('.test.js'));
+
+const resolveRemoteGeocodeCached = async (latitude, longitude) => {
+  if (isRunningUnderNodeTest() && process.env.ENABLE_BACKEND_GEOCODE_PROXY !== 'true') {
+    return null;
+  }
+  const cellKey = `${latitude.toFixed(2)},${longitude.toFixed(2)}`;
+  const cached = geoCellCache.get(cellKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
+
+  let resolved = null;
+  const googleKey = String(process.env.GOOGLE_MAPS_API_KEY || '').trim();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1800);
+
+  try {
+    if (googleKey) {
+      const url = `https://maps.googleapis.com/maps/api/geocode/json?latlng=${encodeURIComponent(
+        latitude
+      )},${encodeURIComponent(longitude)}&key=${encodeURIComponent(googleKey)}`;
+      const res = await fetch(url, { signal: controller.signal });
+      if (res.ok) {
+        const data = await res.json();
+        const comps = data?.results?.[0]?.address_components;
+        if (Array.isArray(comps)) {
+          const pick = (types) =>
+            comps.find((c) => Array.isArray(c.types) && types.some((t) => c.types.includes(t)))?.long_name ||
+            '';
+          resolved = {
+            locality: pick(['sublocality_level_1', 'sublocality', 'neighborhood']),
+            city: pick(['locality', 'administrative_area_level_2']),
+            district: pick(['administrative_area_level_2', 'administrative_area_level_3']),
+            state: pick(['administrative_area_level_1']),
+            pincode: pick(['postal_code']),
+            source: 'google',
+          };
+        }
+      }
+    }
+
+    if (!resolved || (!resolved.locality && !resolved.city)) {
+      const nomUrl = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${encodeURIComponent(
+        latitude
+      )}&lon=${encodeURIComponent(longitude)}&zoom=18&addressdetails=1`;
+      const res = await fetch(nomUrl, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'SmartGaliBackend/1.0' },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const addr = data?.address;
+        if (addr && typeof addr === 'object') {
+          resolved = {
+            locality:
+              addr.suburb ||
+              addr.neighbourhood ||
+              addr.residential ||
+              addr.village ||
+              addr.hamlet ||
+              addr.town ||
+              addr.road ||
+              '',
+            city: addr.city || addr.town || addr.state_district || addr.county || '',
+            district: addr.state_district || addr.county || '',
+            state: addr.state || '',
+            pincode: addr.postcode || '',
+            source: 'nominatim',
+          };
+        }
+      }
+    }
+  } catch (_) {
+    // Non-fatal: client native geocoders still enrich locally
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (resolved && (resolved.locality || resolved.city || resolved.pincode)) {
+    if (geoCellCache.size >= GEO_CELL_CACHE_MAX) {
+      const oldestKey = geoCellCache.keys().next().value;
+      if (oldestKey) geoCellCache.delete(oldestKey);
+    }
+    geoCellCache.set(cellKey, {
+      value: resolved,
+      expiresAt: Date.now() + GEO_CELL_CACHE_TTL_MS,
+    });
+  }
+
+  return resolved;
+};
+
 export const resolveCoordinatesContext = async (rawLat, rawLng) => {
   const latitude = toNullableFloat(rawLat);
   const longitude = toNullableFloat(rawLng);
@@ -908,7 +1010,7 @@ export const resolveCoordinatesContext = async (rawLat, rawLng) => {
 
   let matchedCity = null;
   let cityDistKm = null;
-  if (nearestLocality && minLocDist <= 15.0 && nearestLocality.city_id) {
+  if (nearestLocality && minLocDist <= MAX_LOCALITY_SNAP_KM && nearestLocality.city_id) {
     matchedCity = cities.find((c) => Number(c.id) === Number(nearestLocality.city_id)) || null;
   }
   if (!matchedCity) {
@@ -923,14 +1025,15 @@ export const resolveCoordinatesContext = async (rawLat, rawLng) => {
         matchedCity = c;
       }
     }
-    if (Number.isFinite(minCityDist) && minCityDist <= 45.0) {
+    if (Number.isFinite(minCityDist) && minCityDist <= MAX_CITY_SNAP_KM) {
       cityDistKm = Number(minCityDist.toFixed(2));
     } else {
       matchedCity = null;
     }
   }
 
-  const localityWithinRange = nearestLocality && minLocDist <= 15.0 ? nearestLocality : null;
+  const localityWithinRange =
+    nearestLocality && minLocDist <= MAX_LOCALITY_SNAP_KM ? nearestLocality : null;
   let pincodeRecord = null;
   if (localityWithinRange) {
     const lp = await LocalityPincode.findOne({
@@ -948,12 +1051,6 @@ export const resolveCoordinatesContext = async (rawLat, rawLng) => {
         order: [['display_order', 'ASC'], ['id', 'ASC']],
       });
     }
-  }
-  if (!pincodeRecord && matchedCity) {
-    pincodeRecord = await Pincode.findOne({
-      where: { city_id: matchedCity.id, is_deleted: false, is_active: true },
-      order: [['display_order', 'ASC'], ['id', 'ASC']],
-    });
   }
 
   let stateName = null;
@@ -994,8 +1091,15 @@ export const resolveCoordinatesContext = async (rawLat, rawLng) => {
 
   const locName = localityWithinRange?.name || null;
   const cityName = matchedCity?.name || null;
-  const parts = [locName, cityName].filter(Boolean);
-  if (pincodeRecord?.pincode) parts.push(pincodeRecord.pincode);
+  const geocoded =
+    !localityWithinRange || !matchedCity
+      ? await resolveRemoteGeocodeCached(latitude, longitude).catch(() => null)
+      : null;
+  const parts = [
+    locName || geocoded?.locality || null,
+    cityName || geocoded?.city || null,
+    pincodeRecord?.pincode || geocoded?.pincode || null,
+  ].filter(Boolean);
 
   return {
     latitude,
@@ -1011,6 +1115,7 @@ export const resolveCoordinatesContext = async (rawLat, rawLng) => {
     pincode_id: pincodeRecord?.id ? Number(pincodeRecord.id) : null,
     pincode: pincodeRecord?.pincode || null,
     distance_km: localityWithinRange ? Number(minLocDist.toFixed(2)) : cityDistKm,
+    geocoded,
     display_label:
       parts.length > 0
         ? parts.join(', ')

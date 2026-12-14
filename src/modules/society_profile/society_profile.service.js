@@ -68,18 +68,83 @@ export const createProfile = async (userId, profileData, meta = {}) => {
   }
 };
 
+const calcSocietyDistKm = (lat1, lng1, lat2, lng2) => {
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 6371 * 2 * Math.asin(Math.sqrt(a));
+};
+
+const isSyntheticTestSociety = (name = '') => {
+  const lower = String(name || '').trim().toLowerCase();
+  return lower.startsWith('prd ') || lower.includes('test heights') || /\b\d{10,}\b/.test(lower);
+};
+
 export const getAllProfiles = async (query = {}) => {
   const page = Math.max(1, parseInt(query.page) || 1);
   const limit = Math.min(100, Math.max(1, parseInt(query.limit) || 20));
   const offset = (page - 1) * limit;
 
   const where = { is_deleted: false };
+  if (query.is_active !== undefined) {
+    where.is_active = String(query.is_active).toLowerCase() === 'true' || query.is_active === true;
+  }
   if (query.search && String(query.search).trim()) {
     const q = `%${String(query.search).trim()}%`;
     where[Op.or] = [
       { society_name: { [Op.like]: q } },
       { address: { [Op.like]: q } },
     ];
+  }
+
+  const userLat = query.lat != null && query.lat !== '' ? Number(query.lat) : null;
+  const userLng = query.lng != null && query.lng !== '' ? Number(query.lng) : null;
+  const hasGeo = Number.isFinite(userLat) && Number.isFinite(userLng);
+  const userCity = String(query.city || '').trim().toLowerCase();
+  const hasGeoPriority = (hasGeo || userCity.length > 0) && !query.search && page === 1;
+
+  if (hasGeoPriority) {
+    const allRows = await SocietyProfile.findAll({
+      where,
+      order: [['created_at', 'DESC'], ['id', 'DESC']],
+      include: [
+        { model: User, as: 'admin_user', attributes: ['userId', 'userName', 'email', 'phone'] },
+      ],
+    });
+
+    allRows.sort((a, b) => {
+      const aSynth = isSyntheticTestSociety(a.society_name);
+      const bSynth = isSyntheticTestSociety(b.society_name);
+      if (aSynth !== bSynth) return aSynth ? 1 : -1;
+
+      if (userCity) {
+        const aMatch = `${a.address || ''} ${a.city || ''}`.toLowerCase().includes(userCity);
+        const bMatch = `${b.address || ''} ${b.city || ''}`.toLowerCase().includes(userCity);
+        if (aMatch !== bMatch) return aMatch ? -1 : 1;
+      }
+
+      if (hasGeo) {
+        const aLat = Number(a.latitude);
+        const aLng = Number(a.longitude);
+        const bLat = Number(b.latitude);
+        const bLng = Number(b.longitude);
+        const dA = Number.isFinite(aLat) && Number.isFinite(aLng) ? calcSocietyDistKm(userLat, userLng, aLat, aLng) : 99999;
+        const dB = Number.isFinite(bLat) && Number.isFinite(bLng) ? calcSocietyDistKm(userLat, userLng, bLat, bLng) : 99999;
+        if (dA !== dB) return dA - dB;
+      }
+      return Number(b.id) - Number(a.id);
+    });
+
+    return {
+      data: allRows.slice(0, limit),
+      total: allRows.length,
+      page,
+      limit,
+      totalPages: Math.ceil(allRows.length / limit) || 1,
+    };
   }
 
   const { rows, count } = await SocietyProfile.findAndCountAll({

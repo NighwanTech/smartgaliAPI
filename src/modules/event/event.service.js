@@ -159,11 +159,19 @@ export const getUpcomingEvents = async ({
   cursor,
   limit = 20,
   user = null,
+  upcomingOnly = false,
 }) => {
   const where = {
     is_deleted: false,
     status: EVENT_STATUS.PUBLISHED,
   };
+
+  if (upcomingOnly) {
+    where[Op.and] = [
+      ...(where[Op.and] || []),
+      Sequelize.literal('(Event.end_at >= NOW() OR (Event.end_at IS NULL AND Event.start_at >= NOW()))'),
+    ];
+  }
 
   if (categoryId) where.category_id = categoryId;
   if (eventType) where.event_type = eventType;
@@ -185,16 +193,19 @@ export const getUpcomingEvents = async ({
     where.id = { [Op.lt]: cursor };
   }
 
-  const items = await Event.findAll({
-    where,
-    limit: Number(limit) + 1,
-    order: [['start_at', 'ASC'], ['id', 'DESC']],
-    include: [
-      { model: User, as: 'creator', attributes: ['userId', 'userName', 'email', 'phone'] },
-      { model: Community, as: 'community', attributes: ['communityId', 'communityName', 'cover_image'] },
-      { model: EventCategory, as: 'category', attributes: ['id', 'name', 'icon'] },
-    ],
-  });
+  const [totalCount, items] = await Promise.all([
+    upcomingOnly ? Event.count({ where }) : Promise.resolve(null),
+    Event.findAll({
+      where,
+      limit: Number(limit) + 1,
+      order: [['start_at', 'ASC'], ['id', 'DESC']],
+      include: [
+        { model: User, as: 'creator', attributes: ['userId', 'userName', 'email', 'phone'] },
+        { model: Community, as: 'community', attributes: ['communityId', 'communityName', 'cover_image'] },
+        { model: EventCategory, as: 'category', attributes: ['id', 'name', 'icon'] },
+      ],
+    }),
+  ]);
 
   const hasMore = items.length > Number(limit);
   const results = hasMore ? items.slice(0, Number(limit)) : items;
@@ -224,6 +235,7 @@ export const getUpcomingEvents = async ({
     events: enrichedResults,
     nextCursor,
     hasMore,
+    total: totalCount != null ? Number(totalCount) : enrichedResults.length,
   };
 };
 
@@ -236,6 +248,7 @@ export const getNearbyEvents = async ({
   cursor,
   limit = 20,
   user = null,
+  upcomingOnly = false,
 }) => {
   try {
     eventNearbySearchTotal.inc();
@@ -271,6 +284,9 @@ export const getNearbyEvents = async ({
       Sequelize.literal('Event.latitude BETWEEN ' + minLat + ' AND ' + maxLat),
       Sequelize.literal('Event.longitude BETWEEN ' + minLng + ' AND ' + maxLng),
       Sequelize.literal(distanceSql + ' <= ' + maxDistance),
+      ...(upcomingOnly
+        ? [Sequelize.literal('(Event.end_at >= NOW() OR (Event.end_at IS NULL AND Event.start_at >= NOW()))')]
+        : []),
     ],
   };
 
@@ -281,19 +297,22 @@ export const getNearbyEvents = async ({
     where.id = { [Op.lt]: cursor };
   }
 
-  const items = await Event.findAll({
-    attributes: {
-      include: [[Sequelize.literal(distanceSql), 'distance_km']],
-    },
-    where,
-    limit: Number(limit) + 1,
-    order: [[Sequelize.literal('distance_km'), 'ASC'], ['start_at', 'ASC']],
-    include: [
-      { model: User, as: 'creator', attributes: ['userId', 'userName', 'email', 'phone'] },
-      { model: Community, as: 'community', attributes: ['communityId', 'communityName', 'cover_image'] },
-      { model: EventCategory, as: 'category', attributes: ['id', 'name', 'icon'] },
-    ],
-  });
+  const [totalCount, items] = await Promise.all([
+    upcomingOnly ? Event.count({ where }) : Promise.resolve(null),
+    Event.findAll({
+      attributes: {
+        include: [[Sequelize.literal(distanceSql), 'distance_km']],
+      },
+      where,
+      limit: Number(limit) + 1,
+      order: [[Sequelize.literal('distance_km'), 'ASC'], ['start_at', 'ASC']],
+      include: [
+        { model: User, as: 'creator', attributes: ['userId', 'userName', 'email', 'phone'] },
+        { model: Community, as: 'community', attributes: ['communityId', 'communityName', 'cover_image'] },
+        { model: EventCategory, as: 'category', attributes: ['id', 'name', 'icon'] },
+      ],
+    }),
+  ]);
 
   const hasMore = items.length > Number(limit);
   const results = hasMore ? items.slice(0, Number(limit)) : items;
@@ -330,6 +349,7 @@ export const getNearbyEvents = async ({
     events: enrichedResults,
     nextCursor,
     hasMore,
+    total: totalCount != null ? Number(totalCount) : enrichedResults.length,
   };
 };
 

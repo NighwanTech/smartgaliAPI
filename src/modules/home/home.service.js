@@ -590,9 +590,15 @@ export const getSuperHomeOverview = async ({ user = null, query = {} } = {}) => 
           radiusKm: locQuery.radius_km || 50,
           limit: 6,
           user,
+          upcomingOnly: true,
         })
-      : eventService.getUpcomingEvents({ limit: 6, user }),
-    communityService.getAllCommunities({ limit: 6, page: 1 }),
+      : eventService.getUpcomingEvents({ limit: 6, user, upcomingOnly: true }),
+    communityService.getAllCommunities({
+      limit: 6,
+      page: 1,
+      viewerUserId: userId,
+      onlyDiscoverable: true,
+    }),
     userId ? getHomeFeed(userId, { limit: 3 }) : Promise.resolve({ timeline: [], posts: [] }),
   ]);
 
@@ -629,10 +635,12 @@ export const getSuperHomeOverview = async ({ user = null, query = {} } = {}) => 
     totalSocietiesCount: 0,
   });
 
-  let eventsPayload = settledValue(eventsRes, { events: [] });
+  let eventsPayload = settledValue(eventsRes, { events: [], total: 0 });
   if ((!eventsPayload.events || eventsPayload.events.length === 0) && locQuery.lat != null) {
     // Fallback to upcoming platform/community events if geo events radius had none
-    const fallbackEvents = await eventService.getUpcomingEvents({ limit: 6, user }).catch(() => ({ events: [] }));
+    const fallbackEvents = await eventService
+      .getUpcomingEvents({ limit: 6, user, upcomingOnly: true })
+      .catch(() => ({ events: [], total: 0 }));
     eventsPayload = fallbackEvents;
   }
 
@@ -674,7 +682,7 @@ export const getSuperHomeOverview = async ({ user = null, query = {} } = {}) => 
       serviceCategoriesCount: serviceCategories.length,
       shopsCount: Number(nearbyShopsPayload.total || nearbyShops.length),
       productsCount: Number(nearbyProductsPayload.total || featuredProducts.length),
-      eventsCount: (eventsPayload.events || []).length,
+      eventsCount: Number(eventsPayload.total ?? (eventsPayload.events || []).length),
       communitiesCount: Number(communitiesPayload.total || (communitiesPayload.communities || []).length),
       activeBookingsCount: Number(activity.activeBookingsCount || 0),
       activeOrdersCount: Number(activity.activeOrdersCount || 0),

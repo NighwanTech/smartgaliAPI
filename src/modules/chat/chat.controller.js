@@ -30,13 +30,15 @@ export const getMyChats = async (req, res, next) => {
  */
 export const getOrCreateOneToOneChat = async (req, res, next) => {
   try {
-    const { targetUserId, phoneNumber } = req.body;
+    const { targetUserId, phoneNumber, providerId, listingId } = req.body;
     const userId = req.user.id;
     const created_by = req.user.id;
     if (!userId) return errorResponse(res, 400, 'userId is required');
     const resolvedTargetUserId = await chatService.resolveOneToOneTarget({
       targetUserId,
       phoneNumber,
+      providerId,
+      listingId,
     });
     if (String(userId) === String(resolvedTargetUserId)) return errorResponse(res, 400, 'Cannot create a chat with yourself');
     const result = await chatService.getOrCreateOneToOneChat({

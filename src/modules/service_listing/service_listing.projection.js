@@ -18,6 +18,7 @@ export const toPublicServiceListing = (listing) => {
   const raw = listing.toJSON ? listing.toJSON() : listing;
   const provider = raw.provider || {};
   const providerUser = provider.user || {};
+  const providerUserId = Number(providerUser.userId || provider.user_id || raw.user_id) || null;
   const category = raw.category || provider.category || {};
 
   // Parse JSON fields safely if stringified
@@ -127,8 +128,10 @@ export const toPublicServiceListing = (listing) => {
     distance: raw.distance || (raw.distance_km != null ? `${Number(raw.distance_km).toFixed(1)} km` : null),
     distance_km: raw.distance_km != null ? Number(raw.distance_km) : null,
     matched_by: raw.matched_by || null,
+    provider_user_id: providerUserId,
     provider: {
       id: Number(provider.id || raw.provider_id || 0),
+      user_id: providerUserId,
       name: providerUser.userName || provider.business_name || 'Service Professional',
       business_name: provider.business_name || null,
       provider_type: provider.provider_type || 'Independent Professional',
@@ -155,6 +158,7 @@ export const toPublicProviderProfile = (profile) => {
   if (!profile) return null;
   const raw = profile.toJSON ? profile.toJSON() : profile;
   const user = raw.user || {};
+  const providerUserId = Number(user.userId || raw.user_id) || null;
   const category = raw.category || {};
 
   let publicServiceArea = null;
@@ -175,6 +179,7 @@ export const toPublicProviderProfile = (profile) => {
 
   return {
     id: Number(raw.id),
+    user_id: providerUserId,
     name: user.userName || raw.business_name || 'Service Professional',
     business_name: raw.business_name || null,
     provider_type: raw.provider_type || 'Independent Professional',

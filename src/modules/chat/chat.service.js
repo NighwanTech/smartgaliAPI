@@ -14,6 +14,8 @@ import UserProfile from '../userProfile/userProfile.model.js';
 import Community from '../community/community.model.js';
 import Event from '../event/event.model.js';
 import BusinessProfile from '../business_profile/business_profile.model.js';
+import ServiceProviderProfile from '../service_provider_profile/service_provider_profile.model.js';
+import ServiceListing from '../service_listing/service_listing.model.js';
 import fs from 'fs';
 import path from 'path';
 import env from '../../config/env.js';
@@ -33,9 +35,44 @@ const normalizeRecipientPhone = (value) => {
   return `${hasPlus ? '+' : ''}${digits}`;
 };
 
-export const resolveOneToOneTarget = async ({ targetUserId, phoneNumber }) => {
-  if ((targetUserId == null) === (phoneNumber == null)) {
-    const error = new Error('Provide exactly one of targetUserId or phoneNumber');
+export const resolveOneToOneTarget = async ({
+  targetUserId,
+  phoneNumber,
+  providerId,
+  listingId,
+}) => {
+  let effectiveTargetUserId = targetUserId ?? null;
+
+  if (effectiveTargetUserId == null && phoneNumber == null) {
+    if (providerId != null && Number(providerId) > 0) {
+      const prov = await ServiceProviderProfile.findOne({
+        where: { id: Number(providerId), is_deleted: false },
+        attributes: ['id', 'user_id'],
+      });
+      if (prov?.user_id) {
+        effectiveTargetUserId = Number(prov.user_id);
+      }
+    } else if (listingId != null && Number(listingId) > 0) {
+      const listing = await ServiceListing.findOne({
+        where: { id: Number(listingId), is_deleted: false },
+        attributes: ['id', 'provider_id'],
+        include: [
+          {
+            model: ServiceProviderProfile,
+            as: 'provider',
+            attributes: ['id', 'user_id'],
+            required: false,
+          },
+        ],
+      });
+      if (listing?.provider?.user_id) {
+        effectiveTargetUserId = Number(listing.provider.user_id);
+      }
+    }
+  }
+
+  if ((effectiveTargetUserId == null) === (phoneNumber == null)) {
+    const error = new Error('Provide exactly one of targetUserId, phoneNumber, providerId, or listingId');
     error.statusCode = 400;
     throw error;
   }
@@ -46,9 +83,9 @@ export const resolveOneToOneTarget = async ({ targetUserId, phoneNumber }) => {
     status: 'active',
   };
   let user;
-  if (targetUserId != null) {
+  if (effectiveTargetUserId != null) {
     user = await User.findOne({
-      where: { ...activeUserWhere, userId: targetUserId },
+      where: { ...activeUserWhere, userId: effectiveTargetUserId },
       attributes: ['userId'],
     });
   } else {

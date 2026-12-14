@@ -85,6 +85,8 @@ export const createCommunity = async (req, res, next) => {
 export const getAllCommunities = async (req, res, next) => {
   try {
     const { search, category_id, is_private, cursor, page, limit } = req.query;
+    const viewerUserId = req.user?.id || req.user?.userId || null;
+    const onlyDiscoverable = is_private === undefined || is_private === null || is_private === '';
     const result = await communityService.getAllCommunities({
       search,
       category_id,
@@ -92,6 +94,8 @@ export const getAllCommunities = async (req, res, next) => {
       cursor,
       page,
       limit,
+      viewerUserId,
+      onlyDiscoverable,
     });
     return successResponse(res, 200, 'Communities retrieved successfully', result);
   } catch (error) {
