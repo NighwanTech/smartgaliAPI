@@ -73,7 +73,7 @@ export const createComplaint = async (societyId, userId, complaintData, meta = {
             type: 'info',
             title: 'New Complaint Raised',
             message: `New complaint #${complaint.id} raised: "${complaint.title}" (${complaint.category})`,
-            data: { complaintId: Number(complaint.id), societyId: Number(societyId) },
+            data: { complaintId: Number(complaint.id), societyId: Number(societyId), targetRole: 'society_admin' },
           });
         }
       }
@@ -333,7 +333,7 @@ export const updateComplaintStatus = async (id, societyId, { status, remark }, a
             type: 'info',
             title: 'Worker Accepted Task',
             message: `Worker has accepted your complaint: "${complaint.title}". They will begin work shortly.`,
-            data: { complaintId: Number(id), societyId: Number(societyId) },
+            data: { complaintId: Number(id), societyId: Number(societyId), profileRole: 'resident', targetRole: 'resident' },
           });
         }
         // 2. Notify Admin that worker accepted
@@ -344,7 +344,7 @@ export const updateComplaintStatus = async (id, societyId, { status, remark }, a
             type: 'info',
             title: 'Task Accepted by Worker',
             message: `Worker accepted complaint #${id} ("${complaint.title}").`,
-            data: { complaintId: Number(id), societyId: Number(societyId) },
+            data: { complaintId: Number(id), societyId: Number(societyId), targetRole: 'society_admin' },
           });
         }
       } else if (status === 'in_progress') {
@@ -356,7 +356,7 @@ export const updateComplaintStatus = async (id, societyId, { status, remark }, a
             type: 'info',
             title: 'Work In Progress',
             message: `Maintenance work has started for your complaint: "${complaint.title}".`,
-            data: { complaintId: Number(id), societyId: Number(societyId) },
+            data: { complaintId: Number(id), societyId: Number(societyId), profileRole: 'resident', targetRole: 'resident' },
           });
         }
       } else if (status === 'resolved') {
@@ -368,7 +368,7 @@ export const updateComplaintStatus = async (id, societyId, { status, remark }, a
             type: 'info',
             title: 'Complaint Resolved',
             message: `Your complaint "${complaint.title}" has been marked as resolved. Please review and close.`,
-            data: { complaintId: Number(id), societyId: Number(societyId) },
+            data: { complaintId: Number(id), societyId: Number(societyId), profileRole: 'resident', targetRole: 'resident' },
           });
         }
         // 2. Notify Admin that work is resolved
@@ -379,7 +379,7 @@ export const updateComplaintStatus = async (id, societyId, { status, remark }, a
             type: 'info',
             title: 'Complaint Resolved by Worker',
             message: `Complaint #${id} ("${complaint.title}") has been marked as resolved.`,
-            data: { complaintId: Number(id), societyId: Number(societyId) },
+            data: { complaintId: Number(id), societyId: Number(societyId), targetRole: 'society_admin' },
           });
         }
       } else if (status === 'closed') {
@@ -391,7 +391,7 @@ export const updateComplaintStatus = async (id, societyId, { status, remark }, a
             type: 'info',
             title: 'Task Verified & Closed',
             message: `Your completed task for complaint #${id} ("${complaint.title}") has been closed by the resident.`,
-            data: { complaintId: Number(id), societyId: Number(societyId) },
+            data: { complaintId: Number(id), societyId: Number(societyId), targetRole: 'worker' },
           });
         }
         // 2. Notify Admin that complaint is closed
@@ -402,7 +402,7 @@ export const updateComplaintStatus = async (id, societyId, { status, remark }, a
             type: 'info',
             title: 'Complaint Closed',
             message: `Complaint #${id} ("${complaint.title}") has been closed.`,
-            data: { complaintId: Number(id), societyId: Number(societyId) },
+            data: { complaintId: Number(id), societyId: Number(societyId), targetRole: 'society_admin' },
           });
         }
       }
@@ -574,7 +574,7 @@ export const assignComplaint = async (id, societyId, { assigned_to, reason }, ac
         type: 'info',
         title: 'Task Assigned to You',
         message: `You have been assigned: "${complaint.title}" (${complaint.category})`,
-        data: { complaintId: Number(id), societyId: Number(societyId) },
+        data: { complaintId: Number(id), societyId: Number(societyId), targetRole: 'worker' },
       });
 
       // 2. Notify Resident who raised the complaint
@@ -585,7 +585,7 @@ export const assignComplaint = async (id, societyId, { assigned_to, reason }, ac
           type: 'info',
           title: 'Worker Assigned to Your Complaint',
           message: `A worker has been assigned to your complaint: "${complaint.title}".`,
-          data: { complaintId: Number(id), societyId: Number(societyId) },
+          data: { complaintId: Number(id), societyId: Number(societyId), profileRole: 'resident', targetRole: 'resident' },
         });
       }
     } catch (_notifErr) {

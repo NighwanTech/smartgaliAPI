@@ -284,6 +284,11 @@ export const dispatchDocumentNotification = async (eventType, payload, options =
       continue;
     }
 
+    const isSocietyAdminDocEvent =
+      eventType === DOCUMENT_NOTIFICATION_EVENTS.RESIDENT_DOCUMENT_SHARED ||
+      eventType === DOCUMENT_NOTIFICATION_EVENTS.DOCUMENT_SUBMITTED_FOR_REVIEW ||
+      eventType === DOCUMENT_NOTIFICATION_EVENTS.DOCUMENT_ACKNOWLEDGED;
+
     const notifRecord = await Notification.create({
       society_id: societyId,
       user_id: recipientId,
@@ -298,6 +303,7 @@ export const dispatchDocumentNotification = async (eventType, payload, options =
         version: verStr,
         acknowledgementRequired: Boolean(acknowledgementRequired),
         target: payload.isResidentDocument ? 'resident_document' : 'society_document',
+        targetRole: isSocietyAdminDocEvent ? 'society_admin' : 'resident',
       },
       is_read: false,
       created_by: actorUserId || null,

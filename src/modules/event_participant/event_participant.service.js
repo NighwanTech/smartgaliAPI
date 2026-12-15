@@ -168,6 +168,8 @@ export const setEventRsvp = async (eventId, userId, newStatus) => {
         interested_count: newInterestedCount,
         declined_count: newDeclinedCount,
         community_id: event.community_id,
+        creatorId: event.created_by,
+        title: event.title,
       },
     }, { transaction: t });
 
@@ -272,6 +274,8 @@ export const cancelEventRsvp = async (eventId, userId) => {
         interested_count: newInterested,
         declined_count: newDeclined,
         community_id: event.community_id,
+        creatorId: event.created_by,
+        title: event.title,
       },
     }, { transaction: t });
 

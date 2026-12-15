@@ -1040,12 +1040,21 @@ export const transitionBooking = async (id, action, params = {}, actorUser) => {
         let title = 'Booking Status Update';
         let msg = `Your booking for "${listingTitle}" is now ${nextStatus}.`;
 
-        if (nextStatus === 'accepted') {
-          title = 'Booking Accepted';
-          msg = `Your booking for "${listingTitle}" has been accepted.`;
+        if (nextStatus === 'accepted' || nextStatus === 'confirmed') {
+          title = 'Booking Confirmed';
+          msg = `Your booking for "${listingTitle}" has been confirmed.`;
         } else if (nextStatus === 'rejected') {
           title = 'Booking Rejected';
           msg = `Your booking for "${listingTitle}" was rejected. Reason: ${booking.rejection_reason || 'Unavailable'}`;
+        } else if (nextStatus === 'reschedule_requested') {
+          title = 'Reschedule Proposed';
+          msg = `Provider proposed rescheduling "${listingTitle}"${booking.proposed_reschedule_slot ? ` (${booking.proposed_reschedule_slot})` : ''}. Tap to confirm.`;
+        } else if (nextStatus === 'scheduled') {
+          title = 'Booking Scheduled';
+          msg = `Your booking for "${listingTitle}" is scheduled${booking.time_slot ? ` for ${booking.time_slot}` : ''}.`;
+        } else if (nextStatus === 'cancelled') {
+          title = 'Booking Cancelled';
+          msg = `Your booking for "${listingTitle}" was cancelled by the provider.`;
         } else if (nextStatus === 'on_the_way') {
           title = 'Technician On The Way';
           msg = 'Your service professional is on the way! Doorstep PIN is ready in your booking screen.';
@@ -1114,19 +1123,22 @@ export const transitionBooking = async (id, action, params = {}, actorUser) => {
         }
       }
 
-      // Notify provider if resident cancelled
-      if (isResidentOwner && nextStatus === 'cancelled' && booking.provider?.user_id) {
+      // Notify provider if resident cancelled or rescheduled
+      if (isResidentOwner && (nextStatus === 'cancelled' || (action === 'schedule' && nextStatus === 'scheduled')) && booking.provider?.user_id) {
+        const isCancel = nextStatus === 'cancelled';
         await emitNotification({
           recipientId: booking.provider.user_id,
           actorId,
-          type: 'booking_cancelled',
-          title: 'Booking Cancelled by Resident',
-          message: `Booking #${booking.id} for "${listingTitle}" was cancelled.`,
+          type: isCancel ? 'booking_cancelled' : 'booking_rescheduled',
+          title: isCancel ? 'Booking Cancelled by Resident' : 'Booking Rescheduled by Resident',
+          message: isCancel
+            ? `Booking #${booking.id} for "${listingTitle}" was cancelled.`
+            : `Resident rescheduled booking #${booking.id} for "${listingTitle}"${booking.time_slot ? ` to ${booking.time_slot}` : ''}.`,
           data: {
             target: 'booking',
             bookingId: Number(booking.id),
             providerId: Number(booking.provider_id || booking.provider?.id || 0) || null,
-            status: 'cancelled',
+            status: nextStatus,
             isProvider: true,
             profileRole: 'provider',
             targetRole: 'provider',

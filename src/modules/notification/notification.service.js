@@ -1,3 +1,4 @@
+import { Op } from 'sequelize';
 import Notification from './notification.model.js';
 import User from '../user/user.model.js';
 import UserProfile from '../userProfile/userProfile.model.js';
@@ -113,6 +114,7 @@ export const matchesNotificationScope = (n, { scope, businessId = null, provider
       type.startsWith('provider') ||
       type.startsWith('booking') ||
       type.startsWith('service_') ||
+      type.startsWith('society_service_') ||
       type === 'document_verification' ||
       type.startsWith('payout') ||
       type.startsWith('settlement') ||
@@ -122,13 +124,17 @@ export const matchesNotificationScope = (n, { scope, businessId = null, provider
       prefKey === 'customer_reviews' ||
       prefKey === 'service_reviews' ||
       prefKey === 'settlements_payouts' ||
-      title.includes('provider')
+      title.includes('provider') ||
+      title.includes('service listing') ||
+      title.includes('service request')
     );
   }
 
-  if (normalizedScope === 'resident') {
+  if (normalizedScope === 'resident' || normalizedScope === 'society_admin') {
     if (explicitRole === 'business' || explicitRole === 'provider') return false;
+    if (explicitRole === 'worker' || explicitRole === 'guard') return false;
     if (data.isProvider === true) return false;
+    if (parsedBizId != null && explicitRole !== 'resident' && type === 'business_order') return false;
     if (
       type.startsWith('business_') ||
       type === 'new_order' ||
@@ -137,11 +143,56 @@ export const matchesNotificationScope = (n, { scope, businessId = null, provider
       type === 'product_approval' ||
       type === 'booking_request' ||
       type === 'booking_payment_received' ||
+      type === 'booking_rescheduled' ||
       type === 'provider_verified' ||
-      type === 'document_verification'
+      type === 'document_verification' ||
+      type === 'service_listing' ||
+      type === 'service_review' ||
+      type === 'service_request_review' ||
+      type.startsWith('service_') ||
+      type.startsWith('provider') ||
+      type.startsWith('society_service_') ||
+      type === 'society_guard'
     ) {
       return false;
     }
+
+    // Legacy untagged provider / business / guard records
+    if (
+      title.includes('service listing published') ||
+      title.includes('service listing submitted') ||
+      title.includes('security desk access granted') ||
+      title.includes('new service booking request') ||
+      title.includes('new service review received') ||
+      title.includes('new order received') ||
+      title.includes('new customer enquiry') ||
+      title.includes('new shop follower') ||
+      title.includes('store review') ||
+      title.includes('business profile approved') ||
+      title.includes('business profile rejected') ||
+      title.includes('business document verified') ||
+      title.includes('business document rejected')
+    ) {
+      return false;
+    }
+
+    // Strictly hide society-admin moderation/operations items from ordinary residents
+    if (normalizedScope === 'resident') {
+      if (explicitRole === 'society_admin' || explicitRole === 'admin' || explicitRole === 'super_admin') {
+        return false;
+      }
+      if (
+        title.includes('new complaint raised') ||
+        title.includes('task accepted by worker') ||
+        title.includes('complaint resolved by worker') ||
+        title.includes('new member join request') ||
+        title.includes('new service provider request') ||
+        title.includes('resident document submitted')
+      ) {
+        return false;
+      }
+    }
+
     return true;
   }
 
@@ -476,6 +527,35 @@ export const markAllAsRead = async (
   return affected;
 };
 
+/** Mark all unread notifications for a specific chat thread as read (called when opening/reading chat). */
+export const markChatNotificationsAsRead = async (userId, chatId) => {
+  const numUserId = Number(userId);
+  const numChatId = Number(chatId);
+  if (!Number.isInteger(numUserId) || numUserId <= 0 || !Number.isInteger(numChatId) || numChatId <= 0) {
+    return 0;
+  }
+  const unreadRows = await Notification.findAll({
+    where: {
+      user_id: numUserId,
+      is_deleted: false,
+      is_read: false,
+      type: { [Op.in]: ['message', 'chat_message'] },
+    },
+    attributes: ['id', 'data'],
+    limit: 100,
+  });
+  const matchingIds = unreadRows
+    .filter((row) => Number(parseNotificationDataObj(row.data)?.chatId) === numChatId)
+    .map((row) => row.id);
+  if (matchingIds.length === 0) return 0;
+
+  const [affected] = await Notification.update(
+    { is_read: true, updated_by: numUserId, updatedAt: new Date() },
+    { where: { id: { [Op.in]: matchingIds }, user_id: numUserId, is_deleted: false } }
+  );
+  return affected;
+};
+
 // ── Event-driven notification emitter ─────────────────────────────────────────
 
 /** Resolve a friendly display name for a user, with safe fallbacks. */
@@ -515,6 +595,72 @@ export const resolveDisplayName = async (userId) => {
  * @param {string}  [opts.preferenceKey] — maps to NotificationPreference column
  * @param {boolean} [opts.sendPush=true] — whether to also fire FCM push
  */
+/**
+ * Build merged WhatsApp-style chat notification payload when collapsing repeated
+ * messages from the same chat thread into one unread row.
+ */
+export const mergeChatThreadNotificationPayload = ({
+  existingData = null,
+  existingTitle = null,
+  existingMessage = null,
+  incomingTitle = null,
+  incomingMessage = '',
+  incomingData = {},
+  chatId,
+  actorId = null,
+  actorName = null,
+  preferenceKey = null,
+}) => {
+  const prevData = parseNotificationDataObj(existingData);
+  const nextDataObj = parseNotificationDataObj(incomingData);
+  const cleanLine = String(incomingMessage || '').trim() || 'New message';
+  const prevCount = existingTitle != null || existingMessage != null
+    ? Math.max(1, Number(prevData.messageCount || 1))
+    : 0;
+  const incomingMsgId = nextDataObj.messageId ?? nextDataObj.latestMessageId ?? null;
+  const prevLatestId = prevData.latestMessageId ?? prevData.messageId ?? null;
+  const isDuplicateMessage =
+    prevCount > 0 &&
+    incomingMsgId != null &&
+    prevLatestId != null &&
+    String(incomingMsgId) === String(prevLatestId);
+
+  const messageCount = isDuplicateMessage ? prevCount : prevCount + 1;
+  const prevRecent = Array.isArray(prevData.recentMessages)
+    ? prevData.recentMessages.map((m) => String(m)).filter(Boolean)
+    : (existingMessage ? [String(prevData.latestMessageText || existingMessage)] : []);
+  const recentMessages = isDuplicateMessage
+    ? prevRecent.slice(-5)
+    : [...prevRecent, cleanLine].slice(-5);
+
+  const resolvedTitle =
+    String(incomingTitle || nextDataObj.chatName || existingTitle || actorName || 'New Message').trim();
+  const displayMessage =
+    messageCount > 1 ? `${messageCount} new messages • ${cleanLine}` : cleanLine;
+
+  return {
+    title: resolvedTitle,
+    message: displayMessage,
+    data: {
+      ...prevData,
+      ...nextDataObj,
+      kind: 'chat_message',
+      target: 'chat',
+      chatId: Number(chatId),
+      actorId: actorId ?? prevData.actorId ?? null,
+      actorName: actorName ?? prevData.actorName ?? null,
+      ...(preferenceKey ? { preferenceKey } : {}),
+      latestMessageId: incomingMsgId ?? prevLatestId,
+      latestMessageText: cleanLine,
+      messageCount,
+      recentMessages,
+    },
+    messageCount,
+    recentMessages,
+    latestMessageText: cleanLine,
+  };
+};
+
 // Dual signature support for emitNotification
 export const emitNotification = async (firstArg, secondArg) => {
   let opts = {};
@@ -549,21 +695,107 @@ export const emitNotification = async (firstArg, secondArg) => {
       actorName = await resolveDisplayName(actorId);
     }
 
-    // Build the notification record
-    const notification = await createNotification({
-      user_id: targetUserId,
-      title,
-      message: notifMessage,
-      type,
-      is_read: false,
-      created_by: actorId,
-      data: {
-        ...(data || {}),
+    const rawDataObj = parseNotificationDataObj(data);
+    const rawChatId = rawDataObj.chatId ?? rawDataObj.chat_id ?? null;
+    const parsedChatId = rawChatId != null && rawChatId !== '' ? Number(rawChatId) : null;
+    const normalizedType = String(type || 'info').trim().toLowerCase();
+    const isChatThread =
+      parsedChatId != null &&
+      Number.isInteger(parsedChatId) &&
+      parsedChatId > 0 &&
+      (rawDataObj.kind === 'chat_message' ||
+        normalizedType === 'message' ||
+        normalizedType === 'chat_message');
+
+    let notification = null;
+    let isUpdatedThread = false;
+    let pushTitle = title;
+    let pushBody = notifMessage;
+    let finalData = {
+      ...rawDataObj,
+      actorId,
+      actorName,
+      ...(preferenceKey ? { preferenceKey } : {}),
+    };
+
+    if (isChatThread) {
+      // Respect user's chat/community preference before upserting thread notification
+      if (preferenceKey && preferenceColumns.has(preferenceKey)) {
+        const prefRow = await NotificationPreference.findOne({
+          where: { user_id: targetUserId, is_deleted: false },
+          attributes: [preferenceKey],
+        });
+        if (prefRow && prefRow[preferenceKey] === false) {
+          return null;
+        }
+      }
+
+      const unreadChatRows = await Notification.findAll({
+        where: {
+          user_id: targetUserId,
+          is_read: false,
+          is_deleted: false,
+          type: { [Op.in]: ['message', 'chat_message'] },
+        },
+        order: [['created_at', 'DESC'], ['id', 'DESC']],
+        limit: 30,
+      });
+      const existingThread = unreadChatRows.find(
+        (row) => Number(parseNotificationDataObj(row.data)?.chatId ?? parseNotificationDataObj(row.data)?.chat_id) === parsedChatId
+      );
+
+      const merged = mergeChatThreadNotificationPayload({
+        existingData: existingThread?.data,
+        existingTitle: existingThread?.title,
+        existingMessage: existingThread?.message,
+        incomingTitle: title,
+        incomingMessage: notifMessage,
+        incomingData: rawDataObj,
+        chatId: parsedChatId,
         actorId,
         actorName,
-        ...(preferenceKey ? { preferenceKey } : {}),
-      },
-    });
+        preferenceKey,
+      });
+
+      pushTitle = merged.title;
+      pushBody = merged.message;
+      finalData = merged.data;
+
+      if (existingThread) {
+        const now = new Date();
+        await existingThread.update({
+          title: merged.title,
+          message: merged.message,
+          data: merged.data,
+          is_read: false,
+          created_at: now,
+          updated_by: actorId || targetUserId,
+          updatedAt: now,
+        });
+        notification = existingThread;
+        isUpdatedThread = true;
+      } else {
+        notification = await createNotification({
+          user_id: targetUserId,
+          title: merged.title,
+          message: merged.message,
+          type,
+          is_read: false,
+          created_by: actorId,
+          data: merged.data,
+        });
+      }
+    } else {
+      notification = await createNotification({
+        user_id: targetUserId,
+        title,
+        message: notifMessage,
+        type,
+        is_read: false,
+        created_by: actorId,
+        data: finalData,
+      });
+    }
 
     // Real-time socket emission to recipient's room
     try {
@@ -571,6 +803,10 @@ export const emitNotification = async (firstArg, secondArg) => {
       const io = getIO();
       if (io && notification) {
         const serialized = serializeNotification(notification);
+        if (isUpdatedThread) {
+          io.to(`user:${targetUserId}`).emit('notification:updated', serialized);
+          io.to(`user_${targetUserId}`).emit('notification:updated', serialized);
+        }
         io.to(`user:${targetUserId}`).emit('notification:new', serialized);
         io.to(`user_${targetUserId}`).emit('notification:new', serialized);
         io.to(`user:${targetUserId}`).emit('notification', serialized);
@@ -580,15 +816,41 @@ export const emitNotification = async (firstArg, secondArg) => {
 
     // FCM push: fire-and-forget after DB write succeeds
     if (sendPush && notification) {
+      const collapseTag = isChatThread ? `chat_${parsedChatId}` : undefined;
+      const pushData = {
+        type,
+        ...finalData,
+        ...(isChatThread
+          ? {
+              type: 'chat_message',
+              kind: 'chat_message',
+              chatId: String(parsedChatId),
+              messageCount: String(finalData.messageCount || 1),
+              recentMessages: JSON.stringify(finalData.recentMessages || [notifMessage]),
+            }
+          : {}),
+        actorId: String(actorId ?? ''),
+      };
       sendToUser({
         userId: targetUserId,
-        title,
-        body: notifMessage,
-        data: {
-          type,
-          ...(data || {}),
-          actorId: String(actorId ?? ''),
-        },
+        title: pushTitle,
+        body: pushBody,
+        data: pushData,
+        ...(collapseTag
+          ? {
+              android: {
+                collapseKey: collapseTag,
+                notification: {
+                  tag: collapseTag,
+                  channelId: 'chat_messages_channel',
+                },
+              },
+              apns: {
+                headers: { 'apns-collapse-id': collapseTag },
+                aps: { 'thread-id': collapseTag },
+              },
+            }
+          : {}),
       }).catch((err) => {
         logger.warn('emitNotification', 'fcm_push_failed', {
           recipientId: targetUserId,

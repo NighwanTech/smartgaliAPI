@@ -844,7 +844,10 @@ export const updateListing = async (id, updateData, actorUser) => {
 };
 
 export const moderateListing = async (id, { moderation_status, moderation_remarks }, actorId) => {
-  const listing = await ServiceListing.findOne({ where: { id, is_deleted: false } });
+  const listing = await ServiceListing.findOne({
+    where: { id, is_deleted: false },
+    include: [{ model: ServiceProviderProfile, as: 'provider', attributes: ['id', 'user_id'] }],
+  });
   if (!listing) {
     const error = new Error('Service listing not found');
     error.statusCode = 404;
@@ -864,6 +867,28 @@ export const moderateListing = async (id, { moderation_status, moderation_remark
     before: beforeSnapshot,
     after: listing.toJSON(),
   });
+  if (listing.provider?.user_id) {
+    const isApproved = moderation_status === 'approved';
+    await emitNotification({
+      recipientId: listing.provider.user_id,
+      actorId,
+      type: 'service_listing',
+      title: isApproved ? 'Service Listing Published' : `Service Listing ${moderation_status}`,
+      message: isApproved
+        ? `Your service "${listing.title}" is now live on the marketplace.`
+        : `Your service "${listing.title}" status is ${moderation_status}.${moderation_remarks ? ` Note: ${moderation_remarks}` : ''}`,
+      data: {
+        serviceId: listing.id,
+        status: moderation_status,
+        providerId: Number(listing.provider.id),
+        isProvider: true,
+        profileRole: 'provider',
+        targetRole: 'provider',
+      },
+      preferenceKey: 'booking_requests',
+      sendPush: true,
+    }).catch(() => {});
+  }
   return await getListingById(id);
 };
 
@@ -2064,12 +2089,19 @@ export const submitServiceListingForReview = async (serviceId, actorUser) => {
     await emitNotification({
       recipientId: targetProfile.user_id,
       actorId: null,
-      type: 'info',
+      type: 'service_listing',
       title: targetStatus === 'approved' ? 'Service Listing Published' : 'Service Listing Submitted',
       message: targetStatus === 'approved'
         ? `Your service "${listing.title}" is now live on the marketplace.`
         : `Your service "${listing.title}" was submitted for review.`,
-      data: { serviceId: listing.id, status: targetStatus },
+      data: {
+        serviceId: listing.id,
+        status: targetStatus,
+        providerId: Number(targetProfile.id || listing.provider_id || 0) || null,
+        isProvider: true,
+        profileRole: 'provider',
+        targetRole: 'provider',
+      },
       preferenceKey: 'booking_requests',
       sendPush: true,
     });

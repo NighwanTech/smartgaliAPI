@@ -6,6 +6,8 @@ import BusinessOfferTarget from './business_offer_target.model.js';
 import BusinessProfile from '../business_profile/business_profile.model.js';
 import BusinessProduct from '../business_product/business_product.model.js';
 import BusinessCategory from '../business_category/business_category.model.js';
+import BusinessFollow from '../business_profile/business_follow.model.js';
+import { emitNotification } from '../notification/notification.service.js';
 import {
   buildCampaignPreview,
   buildEvaluableCampaigns,
@@ -398,6 +400,44 @@ export const createOffer = async (offerData = {}) => {
     include: OFFER_INCLUDE,
   });
   invalidateSearchQueryCache().catch(() => {});
+
+  // Notify followers who opted in for store updates (non-blocking)
+  if (full && full.is_active !== false && businessId) {
+    setImmediate(async () => {
+      try {
+        const [biz, followers] = await Promise.all([
+          BusinessProfile.findOne({
+            where: { id: businessId, is_deleted: false },
+            attributes: ['id', 'userId', 'businessName'],
+          }),
+          BusinessFollow.findAll({
+            where: { business_id: businessId, is_active: true, is_deleted: false, notify_updates: true },
+            attributes: ['user_id'],
+            limit: 500,
+          }),
+        ]);
+        const shopName = biz?.businessName || 'A nearby shop';
+        const ownerUserId = biz?.userId || normalized.header.created_by || null;
+        await Promise.all(followers.map((f) => emitNotification({
+          recipientId: f.user_id,
+          actorId: ownerUserId,
+          type: 'offer',
+          title: `New Offer from ${shopName}`,
+          message: full.title || 'Check out the latest deal from your followed shop!',
+          data: {
+            target: 'business',
+            businessId: Number(businessId),
+            offerId: Number(full.id),
+            promoCode: full.promo_code || null,
+            profileRole: 'resident',
+            targetRole: 'resident',
+          },
+          sendPush: true,
+        })));
+      } catch (_) {}
+    });
+  }
+
   return formatOfferForClient(full, storeProducts);
 };
 

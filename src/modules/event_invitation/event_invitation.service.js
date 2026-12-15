@@ -178,6 +178,23 @@ export const respondToInvitation = async (invitationId, userId, responseStatus) 
 
     await transaction.commit();
 
+    // Notify inviter of invitation acceptance / decline
+    await createEvent({
+      event_type: normalizedStatus === INVITATION_STATUS.ACCEPTED
+        ? 'event.invitation_accepted'
+        : 'event.invitation_declined',
+      aggregate_type: 'event',
+      aggregate_id: String(invitation.event_id),
+      payload: {
+        invitationId: Number(invitation.id),
+        eventId: Number(invitation.event_id),
+        eventTitle: invitation.event?.title || 'Event',
+        inviterId: Number(invitation.inviter_user_id),
+        inviteeId: Number(userId),
+        status: normalizedStatus,
+      },
+    }).catch(() => {});
+
     // If accepted, synchronize RSVP state to 'going'
     if (normalizedStatus === INVITATION_STATUS.ACCEPTED) {
       await eventParticipantService.setEventRsvp(invitation.event_id, userId, 'going');

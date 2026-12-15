@@ -11,7 +11,7 @@ import MessageReaction    from '../message_reaction/message_reaction.model.js';
 import MessagePin         from '../message_pin/message_pin.model.js';
 import { createReceiptsForMessage } from '../message_receipt/message_receipt.service.js';
 import { toggleReaction, getReactionSummary, bulkLoadReactions } from '../message_reaction/message_reaction.service.js';
-import { emitNotification, resolveDisplayName } from '../notification/notification.service.js';
+import { emitNotification, markChatNotificationsAsRead, resolveDisplayName } from '../notification/notification.service.js';
 import { checkIdempotencyKey, storeIdempotencyKey } from '../../config/redis.js';
 import { auditMessageEdit, auditMessageDelete, auditMessageForward } from '../modules/../audit_log/audit_log.service.js';
 import { logger } from '../../utils/logger.js';
@@ -403,14 +403,29 @@ export const sendMessage = async (messageData) => {
 
 // Fire-and-forget push notification helper
 const _sendPushNotifications = async (message, chatId, senderId) => {
-  const participants = await ChatParticipant.findAll({
-    where:      { chat_id: chatId, is_deleted: false, user_id: { [Op.ne]: senderId } },
-    attributes: ['user_id', 'is_muted', 'muted_until'],
-  });
+  const [participants, chatMeta, senderProfile] = await Promise.all([
+    ChatParticipant.findAll({
+      where:      { chat_id: chatId, is_deleted: false, user_id: { [Op.ne]: senderId } },
+      attributes: ['user_id', 'is_muted', 'muted_until'],
+    }),
+    Chat.findByPk(chatId, {
+      attributes: ['id', 'chat_type', 'name', 'avatar_url', 'community_id', 'event_id', 'business_id'],
+    }).catch(() => null),
+    UserProfile.findOne({
+      where: { user_id: senderId },
+      attributes: ['fullName', 'avatarUrl'],
+    }).catch(() => null),
+  ]);
 
-  const senderName = await resolveDisplayName(senderId);
-  const preview    = (message.message || 'Sent an attachment').toString();
-  const truncated  = preview.length > 120 ? `${preview.slice(0, 117)}...` : preview;
+  const senderName = (senderProfile?.fullName || await resolveDisplayName(senderId) || 'Someone').toString();
+  const senderAvatar = senderProfile?.avatarUrl || null;
+  const chatType = chatMeta?.chat_type || 'one_to_one';
+  const isGroupChat = ['group', 'community', 'event'].includes(String(chatType).toLowerCase());
+  const chatName = (chatMeta?.name || '').toString().trim() || null;
+  const preview = (message.message || (message.message_type && message.message_type !== 'text' ? `Sent ${message.message_type}` : 'Sent an attachment')).toString();
+  const truncated = preview.length > 120 ? `${preview.slice(0, 117)}...` : preview;
+  const threadTitle = isGroupChat && chatName ? chatName : senderName;
+  const threadLine = isGroupChat ? `${senderName}: ${truncated}` : truncated;
 
   await Promise.all(
     participants
@@ -424,9 +439,26 @@ const _sendPushNotifications = async (message, chatId, senderId) => {
           actorId:       senderId,
           type:          'message',
           preferenceKey: 'community_chat',
-          title:         senderName,
-          message:       truncated,
-          data: { kind: 'chat_message', chatId, messageId: message.id },
+          title:         threadTitle,
+          message:       threadLine,
+          data: {
+            kind: 'chat_message',
+            target: 'chat',
+            chatId: Number(chatId),
+            messageId: Number(message.id),
+            chatType,
+            ...(chatName ? { chatName } : {}),
+            ...(chatMeta?.community_id ? { communityId: Number(chatMeta.community_id) } : {}),
+            ...(chatMeta?.event_id ? { eventId: Number(chatMeta.event_id) } : {}),
+            ...(chatMeta?.business_id ? { chatBusinessId: Number(chatMeta.business_id) } : {}),
+            senderId: Number(senderId),
+            senderName,
+            ...(isGroupChat && chatMeta?.avatar_url
+              ? { avatarUrl: chatMeta.avatar_url }
+              : senderAvatar
+              ? { avatarUrl: senderAvatar, senderAvatar }
+              : {}),
+          },
         })
       )
   );
@@ -496,6 +528,17 @@ export const markMessageRead = async ({ messageId, userId }) => {
     userId,
     readAt: new Date(),
   });
+  markChatNotificationsAsRead(userId, msg.chat_id)
+    .then((cleared) => {
+      if (cleared > 0) {
+        const io = getIO();
+        if (io) {
+          io.to(`user:${userId}`).emit('notification:sync', { chatId: Number(msg.chat_id), cleared });
+          io.to(`user_${userId}`).emit('notification:sync', { chatId: Number(msg.chat_id), cleared });
+        }
+      }
+    })
+    .catch(() => {});
   return msg;
 };
 
@@ -557,6 +600,18 @@ export const markAllRead = async ({ chatId, userId }) => {
       logger.warn('MESSAGE', 'mark_all_read_emit_failed', { chatId, error: err.message });
     }
   }
+
+  markChatNotificationsAsRead(userId, chatId)
+    .then((cleared) => {
+      if (cleared > 0) {
+        const io = getIO();
+        if (io) {
+          io.to(`user:${userId}`).emit('notification:sync', { chatId: Number(chatId), cleared });
+          io.to(`user_${userId}`).emit('notification:sync', { chatId: Number(chatId), cleared });
+        }
+      }
+    })
+    .catch(() => {});
 
   return { success: true };
 };

@@ -61,9 +61,10 @@ export const follow = async (req, res, next) => {
 export const followers = async (req, res, next) => {
   try {
     const userId = req.query.userId ? Number(req.query.userId) : req.user.id;
-    const { page, limit } = req.query;
+    const { page, limit, query, search, q } = req.query;
+    const searchTerm = query || search || q || '';
 
-    const result = await getFollowers(userId, { page, limit, currentUserId: req.user.id });
+    const result = await getFollowers(userId, { page, limit, query: searchTerm, currentUserId: req.user.id });
     return successResponse(res, 200, 'Followers fetched successfully.', result);
   } catch (error) {
     next(error);
@@ -76,9 +77,10 @@ export const followers = async (req, res, next) => {
 export const following = async (req, res, next) => {
   try {
     const userId = req.query.userId ? Number(req.query.userId) : req.user.id;
-    const { page, limit } = req.query;
+    const { page, limit, query, search, q } = req.query;
+    const searchTerm = query || search || q || '';
 
-    const result = await getFollowing(userId, { page, limit, currentUserId: req.user.id });
+    const result = await getFollowing(userId, { page, limit, query: searchTerm, currentUserId: req.user.id });
     return successResponse(res, 200, 'Following fetched successfully.', result);
   } catch (error) {
     next(error);
@@ -118,10 +120,16 @@ export const unfollow = async (req, res, next) => {
 export const discover = async (req, res, next) => {
   try {
     const userId = req.user.id;
-    const { query, search, q, page, limit } = req.query;
+    const { query, search, q, page, limit, role, userRole, includeTests } = req.query;
     const searchTerm = query || search || q || '';
 
-    const result = await discoverUsers(userId, { query: searchTerm, page, limit });
+    const result = await discoverUsers(userId, {
+      query: searchTerm,
+      page,
+      limit,
+      role: role || userRole || '',
+      includeTestUsers: includeTests === 'true' || includeTests === '1',
+    });
     return successResponse(res, 200, 'Users discovered successfully.', result);
   } catch (error) {
     next(error);

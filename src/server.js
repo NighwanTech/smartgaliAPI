@@ -9,6 +9,10 @@ import sequelize, { connectDB } from './config/db.js';
 import { initSocket } from './socket.js';
 import { closeRedisClients, createRedisClients } from './config/redis.js';
 import { closeQueueInfrastructure } from './infrastructure/queues/index.js';
+import {
+  startInProcessOutboxRelay,
+  stopInProcessOutboxRelay,
+} from './modules/outbox/outbox.dispatcher.js';
 
 // Import enterprise models to ensure they are registered before sync
 import './modules/message_receipt/message_receipt.model.js';
@@ -58,6 +62,7 @@ const startServer = async () => {
       console.log(`📱 LAN Network (for Phone): http://192.168.31.15:${env.port}`);
       console.log(`🚀 Server running in ${env.nodeEnv} mode on port ${env.port}`);
       console.log(`🔌 Socket.IO attached — real-time presence & messaging active`);
+      startInProcessOutboxRelay({ io });
     });
 
   } catch (error) {
@@ -76,6 +81,7 @@ const shutdown = async (signal) => {
   forceExit.unref();
   try {
     if (io) await new Promise((resolve) => io.close(resolve));
+    stopInProcessOutboxRelay();
     if (httpServer?.listening) await new Promise((resolve) => httpServer.close(resolve));
     // Close BullMQ queue producers (API does not run workers)
     await closeQueueInfrastructure();

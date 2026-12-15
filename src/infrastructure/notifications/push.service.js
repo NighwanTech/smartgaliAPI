@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Generic FCM push service (no chat business rules).
  */
 
@@ -111,14 +111,14 @@ export const sendToDevice = async ({
 /**
  * Send the same payload to many tokens (sequential; deactivates invalids).
  */
-export const sendToDevices = async ({ tokens, title, body, data }) => {
+export const sendToDevices = async ({ tokens, title, body, data, android = {}, apns = {} }) => {
   const unique = [...new Set((tokens || []).filter(Boolean))];
   const results = [];
   let retriableError = null;
 
   for (const token of unique) {
     try {
-      results.push(await sendToDevice({ token, title, body, data }));
+      results.push(await sendToDevice({ token, title, body, data, android, apns }));
     } catch (error) {
       if (error.retriable) {
         retriableError = error;
@@ -144,13 +144,13 @@ export const sendToDevices = async ({ tokens, title, body, data }) => {
 /**
  * Load active devices for a user and send.
  */
-export const sendToUser = async ({ userId, title, body, data }) => {
+export const sendToUser = async ({ userId, title, body, data, android = {}, apns = {} }) => {
   const devices = await pushServiceDeps.getActiveUserDevices(userId);
   const tokens = devices.map((d) => d.push_token).filter(Boolean);
   if (!tokens.length) {
     return { sent: 0, failed: 0, skipped: 0, results: [], reason: 'no_devices' };
   }
-  return sendToDevices({ tokens, title, body, data });
+  return sendToDevices({ tokens, title, body, data, android, apns });
 };
 
 export default { sendToDevice, sendToDevices, sendToUser };

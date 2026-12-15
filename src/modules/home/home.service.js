@@ -10,6 +10,7 @@ import ServiceProviderProfile from '../service_provider_profile/service_provider
 import ServiceListing from '../service_listing/service_listing.model.js';
 import ServiceBooking from '../service_booking/service_booking.model.js';
 import Notification from '../notification/notification.model.js';
+import { getUnreadCount } from '../notification/notification.service.js';
 import SocietyComplaint from '../society_complaint/society_complaint.model.js';
 import SocietyProfile from '../society_profile/society_profile.model.js';
 import EventParticipant from '../event_participant/event_participant.model.js';
@@ -315,7 +316,7 @@ const loadUserContext = async (userId, tokenUser) => {
   };
 };
 
-const loadActivitySummary = async (userId) => {
+const loadActivitySummary = async (userId, scope = 'resident') => {
   if (!userId) {
     return {
       unreadNotifications: 0,
@@ -329,9 +330,7 @@ const loadActivitySummary = async (userId) => {
 
   const [unreadRes, activeBookingsCountRes, activeBookingsRes, activeOrdersCountRes, activeOrdersRes, rsvpCountRes] =
     await Promise.allSettled([
-      Notification.count({
-        where: { user_id: userId, is_read: false, is_deleted: false },
-      }),
+      getUnreadCount(userId, { scope }),
       ServiceBooking.count({
         where: {
           user_id: userId,
@@ -551,6 +550,14 @@ export const getSuperHomeOverview = async ({ user = null, query = {} } = {}) => 
   const userId = user?.id || user?.userId || null;
   const locQuery = extractLocationQuery(query);
 
+  const normalizedHomeRole = normalizeRole(user?.userRole);
+  const unreadScope =
+    normalizedHomeRole === 'society_admin'
+      ? 'society_admin'
+      : (normalizedHomeRole === 'admin' || normalizedHomeRole === 'super_admin'
+          ? 'admin'
+          : 'resident');
+
   const [
     userContextRes,
     activityRes,
@@ -565,7 +572,7 @@ export const getSuperHomeOverview = async ({ user = null, query = {} } = {}) => 
     feedRes,
   ] = await Promise.allSettled([
     loadUserContext(userId, user),
-    loadActivitySummary(userId),
+    loadActivitySummary(userId, unreadScope),
     serviceCategoryService.getAllCategories(),
     serviceListingService.getAllListings({ ...locQuery, page: 1, limit: 8 }),
     businessCategoryService.getAllCategories(),

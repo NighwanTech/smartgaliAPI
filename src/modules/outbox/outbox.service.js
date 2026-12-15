@@ -1,6 +1,33 @@
-﻿import { Op } from 'sequelize';
+import { Op } from 'sequelize';
 import OutboxEvent from './outbox_event.model.js';
 import { OUTBOX_STATUS } from './outbox.events.js';
+
+const createListeners = new Set();
+
+export const registerOutboxCreateListener = (listener) => {
+  if (typeof listener === 'function') createListeners.add(listener);
+  return () => createListeners.delete(listener);
+};
+
+export const clearOutboxCreateListeners = () => {
+  createListeners.clear();
+};
+
+const notifyCreateListeners = (record, transaction = null) => {
+  if (!record || createListeners.size === 0) return;
+  const fire = () => {
+    for (const listener of createListeners) {
+      try {
+        Promise.resolve(listener(record)).catch(() => {});
+      } catch (_) {}
+    }
+  };
+  if (transaction && typeof transaction.afterCommit === 'function') {
+    transaction.afterCommit(fire);
+  } else {
+    fire();
+  }
+};
 
 /**
  * Create a single outbox event (optionally inside an existing transaction).
@@ -17,7 +44,7 @@ export const createEvent = async (eventData, options = {}) => {
   } = eventData;
 
   try {
-    return await OutboxEvent.create({
+    const created = await OutboxEvent.create({
       event_type,
       aggregate_type,
       aggregate_id,
@@ -28,6 +55,8 @@ export const createEvent = async (eventData, options = {}) => {
       processed_at: null,
       last_error: null,
     }, options);
+    notifyCreateListeners(created, options.transaction);
+    return created;
   } catch (err) {
     if (
       err.name === 'SequelizeUniqueConstraintError' ||
@@ -134,4 +163,6 @@ export default {
   markProcessing,
   markPublished,
   markFailed,
+  registerOutboxCreateListener,
+  clearOutboxCreateListeners,
 };

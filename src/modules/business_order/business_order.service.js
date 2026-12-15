@@ -1310,21 +1310,24 @@ export const updateOrderStatus = async (idOrNumber, nextStatus, options = {}) =>
     try {
       const io = getIO();
       if (io) {
-        if (refreshed?.customer_user_id) {
+        if (refreshed?.customer_user_id && !isCustomerCancel) {
+          const statusLabel = ORDER_STATUS_LABELS[formatted.status] || formatted.status;
           io.to(`user:${refreshed.customer_user_id}`).emit('order:status_updated', formatted);
           io.to(`user_${refreshed.customer_user_id}`).emit('order:status_updated', formatted);
           emitNotification({
             recipientId: refreshed.customer_user_id,
-            actorId: refreshed.business?.userId || null,
+            actorId: refreshed.business?.userId || actorId || null,
             type: 'customer_order_update',
-            title: 'Order Status Update',
-            message: `Your order #${formatted.order_number || formatted.orderNumber} is now ${formatted.status}!`,
+            title: statusLabel,
+            message: `Your order #${formatted.order_number || formatted.orderNumber} is now ${formatted.status}.`,
             data: {
+              target: 'business_order',
               profileRole: 'resident',
               targetRole: 'resident',
               businessId: Number(refreshed.business_id),
               orderId: String(formatted.id),
               orderNumber: formatted.order_number || formatted.orderNumber,
+              status: formatted.status,
             },
             sendPush: true,
           }).catch(() => {});
@@ -1332,6 +1335,25 @@ export const updateOrderStatus = async (idOrNumber, nextStatus, options = {}) =>
         if (refreshed?.business?.userId) {
           io.to(`user:${refreshed.business.userId}`).emit('order:status_updated', formatted);
           io.to(`user_${refreshed.business.userId}`).emit('order:status_updated', formatted);
+          if (isCustomerCancel || formatted.status === 'returned') {
+            emitNotification({
+              recipientId: refreshed.business.userId,
+              actorId: refreshed.customer_user_id || actorId || null,
+              type: 'business_order',
+              title: isCustomerCancel ? 'Order Cancelled by Customer' : 'Order Returned by Customer',
+              message: `Order #${formatted.order_number || formatted.orderNumber} was ${formatted.status}${reason ? `: ${reason}` : '.'}`,
+              data: {
+                target: 'business_order',
+                profileRole: 'business',
+                targetRole: 'business',
+                businessId: Number(refreshed.business_id),
+                orderId: String(formatted.id),
+                orderNumber: formatted.order_number || formatted.orderNumber,
+                status: formatted.status,
+              },
+              sendPush: true,
+            }).catch(() => {});
+          }
         }
         io.to(`business_${refreshed.business_id}`).emit('order:status_updated', formatted);
         io.to(`business:${refreshed.business_id}`).emit('order:status_updated', formatted);
@@ -1373,7 +1395,46 @@ export const confirmOrderPayment = async (
   });
 
   const refreshed = await findOrderByIdOrNumber(order.id);
-  return formatOrder(refreshed);
+  const formatted = formatOrder(refreshed);
+  const orderNum = formatted.order_number || formatted.orderNumber || order.id;
+
+  if (refreshed?.business?.userId) {
+    emitNotification({
+      recipientId: refreshed.business.userId,
+      actorId: refreshed.customer_user_id || null,
+      type: 'business_order',
+      title: 'Order Payment Received',
+      message: `Online payment of ₹${Number(refreshed.total_amount || 0).toFixed(2)} received for order #${orderNum}.`,
+      data: {
+        target: 'business_order',
+        profileRole: 'business',
+        targetRole: 'business',
+        businessId: Number(refreshed.business_id),
+        orderId: String(formatted.id),
+        orderNumber: orderNum,
+      },
+      sendPush: true,
+    }).catch(() => {});
+  }
+  if (refreshed?.customer_user_id) {
+    emitNotification({
+      recipientId: refreshed.customer_user_id,
+      actorId: refreshed.business?.userId || null,
+      type: 'customer_order_update',
+      title: 'Order Payment Confirmed',
+      message: `Your payment of ₹${Number(refreshed.total_amount || 0).toFixed(2)} for order #${orderNum} is confirmed.`,
+      data: {
+        target: 'business_order',
+        profileRole: 'resident',
+        targetRole: 'resident',
+        businessId: Number(refreshed.business_id),
+        orderId: String(formatted.id),
+        orderNumber: orderNum,
+      },
+      sendPush: true,
+    }).catch(() => {});
+  }
+  return formatted;
 };
 
 /**
@@ -1437,6 +1498,43 @@ export const handleRazorpayWebhookEvent = async (event) => {
           if (refreshed?.business_id) {
             io.to(`business_${refreshed.business_id}`).emit('order:status_updated', formatted);
           }
+        }
+        const orderNum = formatted.order_number || formatted.orderNumber || order.id;
+        if (refreshed?.business?.userId) {
+          emitNotification({
+            recipientId: refreshed.business.userId,
+            actorId: refreshed.customer_user_id || null,
+            type: 'business_order',
+            title: 'Order Payment Received',
+            message: `Payment of ₹${Number(refreshed.total_amount || 0).toFixed(2)} captured for order #${orderNum}.`,
+            data: {
+              target: 'business_order',
+              profileRole: 'business',
+              targetRole: 'business',
+              businessId: Number(refreshed.business_id),
+              orderId: String(formatted.id),
+              orderNumber: orderNum,
+            },
+            sendPush: true,
+          }).catch(() => {});
+        }
+        if (refreshed?.customer_user_id) {
+          emitNotification({
+            recipientId: refreshed.customer_user_id,
+            actorId: refreshed.business?.userId || null,
+            type: 'customer_order_update',
+            title: 'Order Payment Confirmed',
+            message: `Your payment of ₹${Number(refreshed.total_amount || 0).toFixed(2)} for order #${orderNum} is confirmed.`,
+            data: {
+              target: 'business_order',
+              profileRole: 'resident',
+              targetRole: 'resident',
+              businessId: Number(refreshed.business_id),
+              orderId: String(formatted.id),
+              orderNumber: orderNum,
+            },
+            sendPush: true,
+          }).catch(() => {});
         }
       } catch (_) {}
 

@@ -378,6 +378,7 @@ export class SocietyServiceAccessService {
             service_id: listing.id,
             provider_id: provider.id,
             status: access.status,
+            targetRole: 'society_admin',
           },
         }).catch(() => {});
       }
@@ -406,6 +407,10 @@ export class SocietyServiceAccessService {
           access_id: access.id,
           society_id: access.society_id,
           service_id: access.service_id,
+          providerId: Number(access.provider_id || 0) || null,
+          isProvider: true,
+          profileRole: 'provider',
+          targetRole: 'provider',
           status: decision,
           reason,
         },

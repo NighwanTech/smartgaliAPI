@@ -111,7 +111,7 @@ export const createMember = async (societyId, actorUserId, memberData, meta = {}
             type: 'info',
             title: 'New Member Join Request',
             message: `New join request for ${member.flat_no || 'unit'} (${member.role}). Please review and approve.`,
-            data: { memberId: Number(member.id), societyId: Number(societyId) },
+            data: { memberId: Number(member.id), societyId: Number(societyId), targetRole: 'society_admin' },
           });
         }
       }
@@ -295,7 +295,7 @@ export const approveMember = async (id, societyId, { status, remark }, actorUser
           message: status === 'active'
             ? `Congratulations! Your membership request for ${member.flat_no || 'your unit'} has been approved.`
             : `Your membership request was rejected: ${remark || 'Please contact society admin.'}`,
-          data: { memberId: Number(member.id), societyId: Number(societyId), status },
+          data: { memberId: Number(member.id), societyId: Number(societyId), status, profileRole: 'resident', targetRole: 'resident' },
         });
       }
     } catch (_notifErr) {

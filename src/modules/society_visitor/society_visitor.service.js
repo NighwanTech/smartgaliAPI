@@ -187,6 +187,7 @@ export const createVisitor = async (societyId, callerUserId, data, meta = {}) =>
                 purpose: visitor.purpose,
                 vehicleNo: visitor.vehicle_no,
                 expectedTime: visitor.expected_time,
+                targetRole: 'guard',
               },
             });
           } catch (notifErr) {
@@ -214,6 +215,7 @@ export const createVisitor = async (societyId, callerUserId, data, meta = {}) =>
                 purpose: visitor.purpose,
                 vehicleNo: visitor.vehicle_no,
                 expectedTime: visitor.expected_time,
+                targetRole: 'society_admin',
               },
             });
           } catch (notifErr) {
@@ -567,6 +569,7 @@ export const updateVisitorStatus = async (id, societyId, { status, remark, reaso
                 flatNo: visitor.flat_no,
                 type: 'society_visitor',
                 status: 'approved',
+                targetRole: 'guard',
               },
             });
           } catch (_) {}
@@ -586,6 +589,7 @@ export const updateVisitorStatus = async (id, societyId, { status, remark, reaso
                 flatNo: visitor.flat_no,
                 type: 'society_visitor',
                 status: 'approved',
+                targetRole: 'society_admin',
               },
             });
           } catch (_) {}
@@ -606,6 +610,7 @@ export const updateVisitorStatus = async (id, societyId, { status, remark, reaso
                 type: 'society_visitor',
                 status: 'denied',
                 reason,
+                targetRole: 'guard',
               },
             });
           } catch (_) {}
@@ -626,6 +631,7 @@ export const updateVisitorStatus = async (id, societyId, { status, remark, reaso
                 type: 'society_visitor',
                 status: 'denied',
                 reason,
+                targetRole: 'society_admin',
               },
             });
           } catch (_) {}
@@ -661,6 +667,7 @@ export const updateVisitorStatus = async (id, societyId, { status, remark, reaso
                 flatNo: visitor.flat_no,
                 type: 'society_visitor',
                 status: 'at_gate',
+                targetRole: 'society_admin',
               },
             });
           } catch (_) {}
@@ -702,6 +709,7 @@ export const updateVisitorStatus = async (id, societyId, { status, remark, reaso
                   type: 'society_visitor',
                   status: 'checked_in',
                   checkInTime: updatePayload.check_in_time,
+                  targetRole: 'society_admin',
                 },
               });
             } catch (_) {}
@@ -744,6 +752,7 @@ export const updateVisitorStatus = async (id, societyId, { status, remark, reaso
                   type: 'society_visitor',
                   status: 'checked_out',
                   checkOutTime: updatePayload.check_out_time,
+                  targetRole: 'society_admin',
                 },
               });
             } catch (_) {}

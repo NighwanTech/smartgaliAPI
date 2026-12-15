@@ -13,6 +13,8 @@ import { OUTBOX_STATUS, OUTBOX_EVENT_TYPES } from './outbox.events.js';
 import { emitNotification } from '../notification/notification.service.js';
 import Community from '../community/community.model.js';
 import CommunityMember from '../communityMember/communityMember.model.js';
+import Event from '../event/event.model.js';
+import EventParticipant from '../event_participant/event_participant.model.js';
 import SocietyMember from '../society_member/society_member.model.js';
 import SocietyProfile from '../society_profile/society_profile.model.js';
 import { dispatchDocumentNotification } from '../society_document/society_document_notification.service.js';
@@ -23,6 +25,28 @@ export const processorDeps = {
   markPublished: (...args) => outboxService.markPublished(...args),
   markFailed: (...args) => outboxService.markFailed(...args),
   emitNotification: (...args) => emitNotification(...args),
+  findEventById: (eventId) =>
+    Event.findOne({ where: { id: eventId, is_deleted: false }, attributes: ['id', 'title', 'created_by', 'community_id', 'society_id'] }),
+  findEventParticipants: (eventId, statuses = ['going', 'interested']) =>
+    EventParticipant.findAll({
+      where: { event_id: eventId, status: statuses, is_deleted: false, is_active: true },
+      attributes: ['user_id', 'status'],
+    }),
+  findCommunityMembers: (communityId, roles = null) =>
+    CommunityMember.findAll({
+      where: {
+        community_id: communityId,
+        status: 'active',
+        is_deleted: false,
+        ...(roles ? { role: roles } : {}),
+      },
+      attributes: ['user_id', 'role'],
+    }),
+  findSocietyMembers: (societyId) =>
+    SocietyMember.findAll({
+      where: { society_id: societyId, status: 'active', is_deleted: false },
+      attributes: ['user_id', 'role'],
+    }),
   handleMessageCreatedPush: async (context, payload) => {
     const dispatchChatPush = context.dispatchChatPush;
     if (typeof dispatchChatPush === 'function') {
@@ -151,10 +175,7 @@ const handleCommunityEvent = async (event) => {
   const deepLinkData = { communityId: Number(communityId), target: 'community' };
 
   if (event.event_type === OUTBOX_EVENT_TYPES.COMMUNITY_JOIN_REQUEST) {
-    const admins = await CommunityMember.findAll({
-      where: { community_id: communityId, role: ['admin', 'moderator'], status: 'active', is_deleted: false },
-      attributes: ['user_id'],
-    });
+    const admins = await processorDeps.findCommunityMembers(communityId, ['admin', 'moderator']);
     await Promise.all(admins.map((row) => processorDeps.emitNotification({
       recipientId: row.user_id,
       actorId: targetId,
@@ -165,10 +186,7 @@ const handleCommunityEvent = async (event) => {
       preferenceKey: 'community_chat',
     })));
   } else if (event.event_type === OUTBOX_EVENT_TYPES.COMMUNITY_ANNOUNCEMENT) {
-    const members = await CommunityMember.findAll({
-      where: { community_id: communityId, status: 'active', is_deleted: false },
-      attributes: ['user_id'],
-    });
+    const members = await processorDeps.findCommunityMembers(communityId);
     await Promise.all(members.map((row) => processorDeps.emitNotification({
       recipientId: row.user_id,
       actorId: payload.userId ?? payload.createdBy,
@@ -176,6 +194,28 @@ const handleCommunityEvent = async (event) => {
       title: payload.title || `Announcement in ${community?.communityName || 'community'}`,
       message: payload.message || 'A new community announcement was posted.',
       data: { ...deepLinkData, announcementId: payload.announcementId, section: 'announcements' },
+      preferenceKey: 'community_chat',
+    })));
+  } else if (event.event_type === OUTBOX_EVENT_TYPES.COMMUNITY_POLL_CREATED) {
+    const members = await processorDeps.findCommunityMembers(communityId);
+    await Promise.all(members.map((row) => processorDeps.emitNotification({
+      recipientId: row.user_id,
+      actorId: payload.userId ?? payload.createdBy,
+      type: 'community_poll',
+      title: `New Poll in ${community?.communityName || 'Community'}`,
+      message: payload.question || 'A new community poll is open for voting.',
+      data: { ...deepLinkData, pollId: payload.pollId, section: 'polls' },
+      preferenceKey: 'community_chat',
+    })));
+  } else if (event.event_type === OUTBOX_EVENT_TYPES.COMMUNITY_MEMBER_JOINED) {
+    const admins = await processorDeps.findCommunityMembers(communityId, ['admin', 'moderator']);
+    await Promise.all(admins.map((row) => processorDeps.emitNotification({
+      recipientId: row.user_id,
+      actorId: targetId,
+      type: 'community',
+      title: community?.communityName || 'New Community Member',
+      message: `A new member joined ${community?.communityName || 'your community'}.`,
+      data: { ...deepLinkData, section: 'members' },
       preferenceKey: 'community_chat',
     })));
   } else if (targetId) {
@@ -208,8 +248,8 @@ const handleCommunityEvent = async (event) => {
 // ── Event Domain Handlers ────────────────────────────────────────
 const handleEventCreated = async (outboxEvent, context = {}) => {
   const payload = outboxEvent.payload || {};
-  const { eventId, community_id, title } = payload;
-  logger.info('OUTBOX', 'event_created_processed', { eventId, community_id, title });
+  const { eventId, community_id, society_id, title, creatorId } = payload;
+  logger.info('OUTBOX', 'event_created_processed', { eventId, community_id, society_id, title });
 
   const io = context.io;
   if (io) {
@@ -219,11 +259,40 @@ const handleEventCreated = async (outboxEvent, context = {}) => {
       io.emit('event:created', payload);
     }
   }
+
+  try {
+    const recipientSet = new Set();
+    if (community_id) {
+      const members = await processorDeps.findCommunityMembers(community_id);
+      for (const m of members) recipientSet.add(Number(m.user_id));
+    }
+    if (society_id) {
+      const socMembers = await processorDeps.findSocietyMembers(society_id);
+      for (const m of socMembers) recipientSet.add(Number(m.user_id));
+    }
+    await Promise.all([...recipientSet].map((uid) => processorDeps.emitNotification({
+      recipientId: uid,
+      actorId: creatorId || null,
+      type: 'event',
+      title: 'New Event Scheduled',
+      message: title ? `"${title}" is coming up. Tap to view details & RSVP.` : 'A new neighborhood event was created.',
+      data: {
+        target: 'event',
+        eventId: Number(eventId),
+        ...(community_id ? { communityId: Number(community_id) } : {}),
+        ...(society_id ? { societyId: Number(society_id) } : {}),
+        profileRole: 'resident',
+      },
+      preferenceKey: 'event_reminders',
+    })));
+  } catch (err) {
+    logger.warn('OUTBOX', 'event_created_notif_failed', { eventId, error: err?.message });
+  }
 };
 
 const handleEventUpdated = async (outboxEvent, context = {}) => {
   const payload = outboxEvent.payload || {};
-  const { eventId, community_id } = payload;
+  const { eventId, community_id, updatedBy, title } = payload;
   logger.info('OUTBOX', 'event_updated_processed', { eventId, community_id });
 
   const io = context.io;
@@ -231,17 +300,51 @@ const handleEventUpdated = async (outboxEvent, context = {}) => {
     io.to(`event:${eventId}`).emit('event:updated', payload);
     if (community_id) io.to(`community:${community_id}`).emit('event:updated', payload);
   }
+
+  try {
+    const participants = await processorDeps.findEventParticipants(eventId, ['going', 'interested']);
+    const evt = title ? { title } : await processorDeps.findEventById(eventId);
+    const eventTitle = title || evt?.title || 'an event';
+    await Promise.all(participants.map((p) => processorDeps.emitNotification({
+      recipientId: p.user_id,
+      actorId: updatedBy || null,
+      type: 'event',
+      title: 'Event Details Updated',
+      message: `"${eventTitle}" has been updated by the organizer.`,
+      data: { target: 'event', eventId: Number(eventId), profileRole: 'resident' },
+      preferenceKey: 'event_reminders',
+    })));
+  } catch (err) {
+    logger.warn('OUTBOX', 'event_updated_notif_failed', { eventId, error: err?.message });
+  }
 };
 
 const handleEventCancelled = async (outboxEvent, context = {}) => {
   const payload = outboxEvent.payload || {};
-  const { eventId, community_id, reason } = payload;
+  const { eventId, community_id, reason, cancelledBy, title } = payload;
   logger.info('OUTBOX', 'event_cancelled_processed', { eventId, community_id, reason });
 
   const io = context.io;
   if (io) {
     io.to(`event:${eventId}`).emit('event:cancelled', payload);
     if (community_id) io.to(`community:${community_id}`).emit('event:cancelled', payload);
+  }
+
+  try {
+    const participants = await processorDeps.findEventParticipants(eventId, ['going', 'interested', 'invited']);
+    const evt = title ? { title } : await processorDeps.findEventById(eventId);
+    const eventTitle = title || evt?.title || 'Event';
+    await Promise.all(participants.map((p) => processorDeps.emitNotification({
+      recipientId: p.user_id,
+      actorId: cancelledBy || null,
+      type: 'event',
+      title: 'Event Cancelled',
+      message: `"${eventTitle}" has been cancelled.${reason ? ` Reason: ${reason}` : ''}`,
+      data: { target: 'event', eventId: Number(eventId), status: 'cancelled', profileRole: 'resident' },
+      preferenceKey: 'event_reminders',
+    })));
+  } catch (err) {
+    logger.warn('OUTBOX', 'event_cancelled_notif_failed', { eventId, error: err?.message });
   }
 };
 
@@ -259,7 +362,7 @@ const handleEventDeleted = async (outboxEvent, context = {}) => {
 
 const handleEventRsvpChanged = async (outboxEvent, context = {}) => {
   const payload = outboxEvent.payload || {};
-  const { eventId, userId, newStatus, going_count, interested_count, declined_count } = payload;
+  const { eventId, userId, newStatus, going_count, interested_count, declined_count, creatorId, title } = payload;
   logger.info('OUTBOX', 'event_rsvp_changed_processed', { eventId, userId, newStatus, going_count });
 
   const io = context.io;
@@ -272,6 +375,84 @@ const handleEventRsvpChanged = async (outboxEvent, context = {}) => {
       declined_count,
     });
   }
+
+  try {
+    if (['going', 'interested'].includes(String(newStatus || '').toLowerCase())) {
+      const evt = (creatorId && title) ? { created_by: creatorId, title } : await processorDeps.findEventById(eventId);
+      const hostId = creatorId || evt?.created_by;
+      if (hostId && Number(hostId) !== Number(userId)) {
+        await processorDeps.emitNotification({
+          recipientId: hostId,
+          actorId: userId,
+          type: 'event',
+          title: 'New Event RSVP',
+          message: `Someone marked "${newStatus}" for "${title || evt?.title || 'your event'}".`,
+          data: { target: 'event', eventId: Number(eventId), status: newStatus, profileRole: 'resident' },
+          preferenceKey: 'event_reminders',
+        });
+      }
+    }
+  } catch (err) {
+    logger.warn('OUTBOX', 'event_rsvp_notif_failed', { eventId, error: err?.message });
+  }
+};
+
+const handleEventInvitationReceived = async (outboxEvent, context = {}) => {
+  const payload = outboxEvent.payload || {};
+  const { invitationId, eventId, eventTitle, inviterId, inviterName, inviteeId } = payload;
+  if (!inviteeId) return;
+
+  const io = context.io;
+  if (io) {
+    io.to(`user:${inviteeId}`).emit('event:invitation_received', payload);
+    io.to(`user_${inviteeId}`).emit('event:invitation_received', payload);
+  }
+
+  await processorDeps.emitNotification({
+    recipientId: inviteeId,
+    actorId: inviterId || null,
+    type: 'event_invitation',
+    title: 'Event Invitation',
+    message: `${inviterName || 'A member'} invited you to "${eventTitle || 'an event'}".`,
+    data: {
+      target: 'event_invitation',
+      eventId: Number(eventId),
+      invitationId: Number(invitationId),
+      profileRole: 'resident',
+    },
+    preferenceKey: 'event_reminders',
+  });
+};
+
+const handleEventInvitationResponse = async (outboxEvent, context = {}) => {
+  const payload = outboxEvent.payload || {};
+  const { invitationId, eventId, eventTitle, inviterId, inviteeId, status } = payload;
+  if (!inviterId) return;
+
+  const accepted = String(status || '').toLowerCase() === 'accepted';
+  const io = context.io;
+  if (io) {
+    io.to(`user:${inviterId}`).emit('event:invitation_responded', payload);
+    io.to(`user_${inviterId}`).emit('event:invitation_responded', payload);
+  }
+
+  await processorDeps.emitNotification({
+    recipientId: inviterId,
+    actorId: inviteeId || null,
+    type: 'event',
+    title: accepted ? 'Event Invite Accepted' : 'Event Invite Declined',
+    message: accepted
+      ? `Your invitation to "${eventTitle || 'your event'}" was accepted!`
+      : `Your invitation to "${eventTitle || 'your event'}" was declined.`,
+    data: {
+      target: 'event',
+      eventId: Number(eventId),
+      invitationId: Number(invitationId),
+      status,
+      profileRole: 'resident',
+    },
+    preferenceKey: 'event_reminders',
+  });
 };
 
 const handleEventReminderRequired = async (outboxEvent) => {
@@ -311,17 +492,14 @@ const handleSocietyEvent = async (event, context = {}) => {
       type: 'alert',
       title: 'Visitor at Gate',
       message: `${payload.visitorName || 'A visitor'} has arrived at the gate for flat ${payload.flatNo || ''}.`,
-      data: { societyId: Number(societyId), visitorId: payload.visitorId, target: 'society_visitor' },
+      data: { societyId: Number(societyId), visitorId: payload.visitorId, target: 'society_visitor', targetRole: 'resident' },
       preferenceKey: 'visitor_alerts',
     });
   }
 
   // 2. Announcement Created -> Notify Society Members
   if (event.event_type === 'society.announcement_created') {
-    const members = await SocietyMember.findAll({
-      where: { society_id: societyId, status: 'active', is_deleted: false },
-      attributes: ['user_id'],
-    });
+    const members = await processorDeps.findSocietyMembers(societyId);
     await Promise.all(members.map((row) => processorDeps.emitNotification({
       recipientId: row.user_id,
       actorId: payload.createdBy,
@@ -344,7 +522,7 @@ const handleSocietyEvent = async (event, context = {}) => {
       type: 'info',
       title: 'Complaint Status Updated',
       message: `Your complaint #${payload.complaintId} status changed to ${payload.status}.`,
-      data: { societyId: Number(societyId), complaintId: payload.complaintId, target: 'society_complaint' },
+      data: { societyId: Number(societyId), complaintId: payload.complaintId, target: 'society_complaint', profileRole: 'resident', targetRole: 'resident' },
       preferenceKey: 'complaint_updates',
     });
   }
@@ -359,7 +537,7 @@ const handleSocietyEvent = async (event, context = {}) => {
         type: 'info',
         title: 'New Complaint Assigned',
         message: `You have been assigned complaint #CMP-${String(payload.complaintId).padStart(4, '0')}.`,
-        data: { societyId: Number(societyId), complaintId: payload.complaintId, target: 'society_complaint' },
+        data: { societyId: Number(societyId), complaintId: payload.complaintId, target: 'society_complaint', targetRole: 'worker' },
         preferenceKey: 'complaint_updates',
       });
     }
@@ -371,7 +549,7 @@ const handleSocietyEvent = async (event, context = {}) => {
         type: 'info',
         title: 'Complaint Assigned',
         message: `Your complaint #CMP-${String(payload.complaintId).padStart(4, '0')} has been assigned to staff.`,
-        data: { societyId: Number(societyId), complaintId: payload.complaintId, target: 'society_complaint' },
+        data: { societyId: Number(societyId), complaintId: payload.complaintId, target: 'society_complaint', profileRole: 'resident', targetRole: 'resident' },
         preferenceKey: 'complaint_updates',
       });
     }
@@ -379,10 +557,7 @@ const handleSocietyEvent = async (event, context = {}) => {
 
   // 4. Poll Created -> Notify Members
   if (event.event_type === 'society.poll_created') {
-    const members = await SocietyMember.findAll({
-      where: { society_id: societyId, status: 'active', is_deleted: false },
-      attributes: ['user_id'],
-    });
+    const members = await processorDeps.findSocietyMembers(societyId);
     await Promise.all(members.map((row) => processorDeps.emitNotification({
       recipientId: row.user_id,
       actorId: payload.createdBy,
@@ -392,6 +567,41 @@ const handleSocietyEvent = async (event, context = {}) => {
       data: { societyId: Number(societyId), pollId: payload.pollId, target: 'society_poll' },
       preferenceKey: 'society_announcements',
     })));
+  }
+
+  // 4b. Emergency Alert -> Notify Active Society Members Urgently
+  if (event.event_type === 'society.emergency_alert' || event.event_type === OUTBOX_EVENT_TYPES.SOCIETY_EMERGENCY_ALERT) {
+    const members = await processorDeps.findSocietyMembers(societyId);
+    await Promise.all(members.map((row) => processorDeps.emitNotification({
+      recipientId: row.user_id,
+      actorId: payload.triggeredBy,
+      type: 'emergency',
+      title: payload.title || 'Society Emergency Alert',
+      message: payload.message || 'An emergency alert has been issued by your society.',
+      data: { societyId: Number(societyId), severity: payload.severity || 'critical', target: 'society_emergency' },
+    })));
+  }
+
+  // 4c. Membership Role Change / Removal -> Notify Resident
+  if (event.event_type === 'society.role_changed' && payload.userId) {
+    await processorDeps.emitNotification({
+      recipientId: payload.userId,
+      actorId: payload.updatedBy || null,
+      type: 'info',
+      title: 'Society Role Updated',
+      message: `Your society role has been updated to ${payload.newRole || 'member'}.`,
+      data: { societyId: Number(societyId), target: 'society', profileRole: 'resident', targetRole: 'resident' },
+    });
+  }
+  if (event.event_type === 'society.member_removed' && payload.userId) {
+    await processorDeps.emitNotification({
+      recipientId: payload.userId,
+      actorId: payload.removedBy || null,
+      type: 'alert',
+      title: 'Removed from Society',
+      message: 'Your society membership has been removed by the society administration.',
+      data: { societyId: Number(societyId), target: 'society', profileRole: 'resident', targetRole: 'resident' },
+    });
   }
 
   // 5. Document Lifecycle & Notification Events
@@ -433,6 +643,11 @@ const handlers = {
   [OUTBOX_EVENT_TYPES.EVENT_DELETED]: handleEventDeleted,
   [OUTBOX_EVENT_TYPES.EVENT_RSVP_CHANGED]: handleEventRsvpChanged,
   [OUTBOX_EVENT_TYPES.EVENT_REMINDER_REQUIRED]: handleEventReminderRequired,
+  [OUTBOX_EVENT_TYPES.EVENT_INVITATION_RECEIVED]: handleEventInvitationReceived,
+  [OUTBOX_EVENT_TYPES.EVENT_INVITATION_ACCEPTED]: handleEventInvitationResponse,
+  [OUTBOX_EVENT_TYPES.EVENT_INVITATION_DECLINED]: handleEventInvitationResponse,
+  [OUTBOX_EVENT_TYPES.SOCIETY_EMERGENCY_ALERT]: handleSocietyEvent,
+  'society.emergency_alert': handleSocietyEvent,
   [OUTBOX_EVENT_TYPES.SOCIETY_CREATED]: handleSocietyEvent,
   [OUTBOX_EVENT_TYPES.SOCIETY_UPDATED]: handleSocietyEvent,
   [OUTBOX_EVENT_TYPES.SOCIETY_DELETED]: handleSocietyEvent,

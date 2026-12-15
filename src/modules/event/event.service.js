@@ -127,6 +127,7 @@ export const createEvent = async (eventData, creatorId, user = null) => {
         eventId: event.id,
         title: event.title,
         community_id: event.community_id,
+        society_id: event.society_id,
         creatorId,
         start_at: event.start_at,
         event_type: event.event_type,
@@ -436,7 +437,14 @@ export const updateEvent = async (id, updateData, user) => {
     event_type: OUTBOX_EVENT_TYPES.EVENT_UPDATED,
     aggregate_type: OUTBOX_AGGREGATE_TYPES.EVENT,
     aggregate_id: id,
-    payload: { eventId: id, updateData, updatedBy: user.id },
+    payload: {
+      eventId: id,
+      title: updated.title,
+      community_id: event.community_id,
+      society_id: event.society_id,
+      updateData,
+      updatedBy: user.id,
+    },
   });
 
   await invalidateEventCaches(id, event.community_id);
@@ -485,7 +493,7 @@ export const cancelEvent = async (id, reason, user) => {
     event_type: OUTBOX_EVENT_TYPES.EVENT_CANCELLED,
     aggregate_type: OUTBOX_AGGREGATE_TYPES.EVENT,
     aggregate_id: id,
-    payload: { eventId: id, reason, cancelledBy: user.id, community_id: event.community_id },
+    payload: { eventId: id, title: event.title, reason, cancelledBy: user.id, community_id: event.community_id },
   });
 
   await invalidateEventCaches(id, event.community_id);
@@ -537,7 +545,7 @@ export const softDeleteEvent = async (id, deletedRemarks, user) => {
     event_type: OUTBOX_EVENT_TYPES.EVENT_DELETED,
     aggregate_type: OUTBOX_AGGREGATE_TYPES.EVENT,
     aggregate_id: id,
-    payload: { eventId: id, deletedBy: user.id, community_id: event.community_id },
+    payload: { eventId: id, title: event.title, deletedBy: user.id, community_id: event.community_id },
   });
 
   await invalidateEventCaches(id, event.community_id);

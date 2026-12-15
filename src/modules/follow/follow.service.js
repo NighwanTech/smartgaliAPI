@@ -317,28 +317,41 @@ export const unfollowUser = async (followerId, followingId, correlationId) => {
  * @param {number} userId — the user whose followers to fetch
  * @param {object} pagination — { page, limit }
  */
-export const getFollowers = async (userId, { page = 1, limit = 20, currentUserId } = {}) => {
+export const getFollowers = async (userId, { page = 1, limit = 20, currentUserId, query = '' } = {}) => {
   await ensureFollowSchemaReady();
   const safePage = Math.max(1, Number(page) || 1);
   const safeLimit = Math.min(50, Math.max(1, Number(limit) || 20));
   const offset = (safePage - 1) * safeLimit;
   const viewerId = currentUserId ? Number(currentUserId) : userId;
 
+  const trimmed = String(query || '').trim();
+  const userWhere = { is_deleted: false, is_active: true };
+  if (trimmed) {
+    userWhere[Op.or] = [
+      { userName: { [Op.like]: `%${trimmed}%` } },
+      { '$follower.profile.fullName$': { [Op.like]: `%${trimmed}%` } },
+      { '$follower.profile.locationName$': { [Op.like]: `%${trimmed}%` } },
+    ];
+  }
+
   const { count, rows } = await Follow.findAndCountAll({
     where: { following_id: userId, status: 'accepted', is_deleted: false },
     include: [{
       model: User,
       as: 'follower',
-      attributes: SAFE_USER_ATTRIBUTES,
-      where: { is_deleted: false, is_active: true },
+      attributes: [...SAFE_USER_ATTRIBUTES, 'userRole'],
+      where: userWhere,
       required: true,
       include: [{
         model: UserProfile,
         as: 'profile',
-        attributes: SAFE_PROFILE_ATTRIBUTES,
+        attributes: [...SAFE_PROFILE_ATTRIBUTES, 'locationName'],
         required: false,
       }],
     }],
+    distinct: true,
+    col: 'id',
+    subQuery: false,
     limit: safeLimit,
     offset,
     order: [['id', 'DESC']],
@@ -371,11 +384,15 @@ export const getFollowers = async (userId, { page = 1, limit = 20, currentUserId
     total: count,
     page: safePage,
     limit: safeLimit,
-    totalPages: Math.ceil(count / safeLimit),
+    totalPages: Math.ceil(count / safeLimit) || 1,
+    hasMore: safePage * safeLimit < count,
     followers: rows.map((r) => {
       const u = serializeUser(r.follower);
+      u.userRole = r.follower?.userRole || 'resident';
+      u.locationName = r.follower?.profile?.locationName || null;
       u.isFollowing = followingBackSet.has(u.userId);
       u.isRequested = pendingBackSet.has(u.userId);
+      u.followsYou = true;
       return u;
     }),
   };
@@ -387,30 +404,43 @@ export const getFollowers = async (userId, { page = 1, limit = 20, currentUserId
  * Returns paginated list of users that the given userId follows.
  *
  * @param {number} userId — the user whose following list to fetch
- * @param {object} pagination — { page, limit, currentUserId }
+ * @param {object} pagination — { page, limit, currentUserId, query }
  */
-export const getFollowing = async (userId, { page = 1, limit = 20, currentUserId } = {}) => {
+export const getFollowing = async (userId, { page = 1, limit = 20, currentUserId, query = '' } = {}) => {
   await ensureFollowSchemaReady();
   const safePage = Math.max(1, Number(page) || 1);
   const safeLimit = Math.min(50, Math.max(1, Number(limit) || 20));
   const offset = (safePage - 1) * safeLimit;
   const viewerId = currentUserId ? Number(currentUserId) : userId;
 
+  const trimmed = String(query || '').trim();
+  const userWhere = { is_deleted: false, is_active: true };
+  if (trimmed) {
+    userWhere[Op.or] = [
+      { userName: { [Op.like]: `%${trimmed}%` } },
+      { '$following.profile.fullName$': { [Op.like]: `%${trimmed}%` } },
+      { '$following.profile.locationName$': { [Op.like]: `%${trimmed}%` } },
+    ];
+  }
+
   const { count, rows } = await Follow.findAndCountAll({
     where: { follower_id: userId, status: 'accepted', is_deleted: false },
     include: [{
       model: User,
       as: 'following',
-      attributes: SAFE_USER_ATTRIBUTES,
-      where: { is_deleted: false, is_active: true },
+      attributes: [...SAFE_USER_ATTRIBUTES, 'userRole'],
+      where: userWhere,
       required: true,
       include: [{
         model: UserProfile,
         as: 'profile',
-        attributes: SAFE_PROFILE_ATTRIBUTES,
+        attributes: [...SAFE_PROFILE_ATTRIBUTES, 'locationName'],
         required: false,
       }],
     }],
+    distinct: true,
+    col: 'id',
+    subQuery: false,
     limit: safeLimit,
     offset,
     order: [['id', 'DESC']],
@@ -433,15 +463,33 @@ export const getFollowing = async (userId, { page = 1, limit = 20, currentUserId
     viewerFollowingSet = new Set(viewerRows.map((r) => Number(r.following_id)));
   }
 
+  let followsBackSet = new Set();
+  if (followingUserIds.length > 0 && viewerId) {
+    const backRows = await Follow.findAll({
+      where: {
+        follower_id: { [Op.in]: followingUserIds },
+        following_id: viewerId,
+        status: 'accepted',
+        is_deleted: false,
+      },
+      attributes: ['follower_id'],
+    }).catch(() => []);
+    followsBackSet = new Set(backRows.map((r) => Number(r.follower_id)));
+  }
+
   return {
     total: count,
     page: safePage,
     limit: safeLimit,
-    totalPages: Math.ceil(count / safeLimit),
+    totalPages: Math.ceil(count / safeLimit) || 1,
+    hasMore: safePage * safeLimit < count,
     following: rows.map((r) => {
       const u = serializeUser(r.following);
+      u.userRole = r.following?.userRole || 'resident';
+      u.locationName = r.following?.profile?.locationName || null;
       u.isFollowing = viewerFollowingSet.has(u.userId);
       u.isRequested = false;
+      u.followsYou = followsBackSet.has(u.userId);
       return u;
     }),
   };
@@ -476,29 +524,73 @@ export const isFollowing = async (followerId, followingId) => {
  * @param {number} currentUserId — The authenticated user ID
  * @param {object} options — { query, page, limit }
  */
-export const discoverUsers = async (currentUserId, { query = '', page = 1, limit = 20 } = {}) => {
+const ROLE_FILTER_GROUPS = {
+  resident: ['resident', 'society_admin'],
+  shopkeeper: ['shopkeeper', 'business', 'business_owner'],
+  business: ['shopkeeper', 'business', 'business_owner'],
+  service_provider: ['service_provider', 'provider'],
+  provider: ['service_provider', 'provider'],
+  admin: ['admin', 'super_admin', 'society_admin'],
+};
+
+const TEST_USER_PREFIXES = [
+  'TestAdmin_%',
+  'TestProvider%',
+  'TestResident_%',
+  'IsoRes_%',
+  'IsoProv_%',
+  'IsoBiz_%',
+  'AuditUser_%',
+];
+
+export const discoverUsers = async (
+  currentUserId,
+  { query = '', page = 1, limit = 20, role = '', includeTestUsers = false } = {}
+) => {
   await ensureFollowSchemaReady();
   const safePage = Math.max(1, Number(page) || 1);
   const safeLimit = Math.min(50, Math.max(1, Number(limit) || 20));
   const offset = (safePage - 1) * safeLimit;
 
-  const where = {
-    userId: { [Op.ne]: currentUserId },
-    is_deleted: false,
-    is_active: true,
-  };
+  const andClauses = [
+    { userId: { [Op.ne]: currentUserId } },
+    { is_deleted: false },
+    { is_active: true },
+    { [Op.or]: [{ status: 'active' }, { status: null }] },
+    { [Op.or]: [{ userRole: null }, { userRole: { [Op.ne]: 'guest' } }] },
+  ];
+
+  if (!includeTestUsers) {
+    for (const pattern of TEST_USER_PREFIXES) {
+      andClauses.push({
+        [Op.or]: [
+          { userName: null },
+          { userName: { [Op.notLike]: pattern } },
+        ],
+      });
+    }
+  }
+
+  const normalizedRole = String(role || '').trim().toLowerCase();
+  if (normalizedRole && normalizedRole !== 'all') {
+    const matchedRoles = ROLE_FILTER_GROUPS[normalizedRole] || [normalizedRole];
+    andClauses.push({ userRole: { [Op.in]: matchedRoles } });
+  }
 
   const trimmed = String(query || '').trim();
   if (trimmed) {
-    where[Op.or] = [
-      { userName: { [Op.like]: `%${trimmed}%` } },
-      { '$profile.fullName$': { [Op.like]: `%${trimmed}%` } },
-      { phone: { [Op.like]: `%${trimmed}%` } },
-    ];
+    andClauses.push({
+      [Op.or]: [
+        { userName: { [Op.like]: `%${trimmed}%` } },
+        { '$profile.fullName$': { [Op.like]: `%${trimmed}%` } },
+        { '$profile.locationName$': { [Op.like]: `%${trimmed}%` } },
+        { phone: { [Op.like]: `%${trimmed}%` } },
+      ],
+    });
   }
 
   const { count, rows } = await User.findAndCountAll({
-    where,
+    where: { [Op.and]: andClauses },
     attributes: ['userId', 'userName', 'userRole'],
     include: [{
       model: UserProfile,
@@ -506,6 +598,8 @@ export const discoverUsers = async (currentUserId, { query = '', page = 1, limit
       attributes: ['fullName', 'avatarUrl', 'locationName', 'bio'],
       required: false,
     }],
+    distinct: true,
+    col: 'userId',
     limit: safeLimit,
     offset,
     order: [['userId', 'DESC']],
@@ -515,16 +609,28 @@ export const discoverUsers = async (currentUserId, { query = '', page = 1, limit
   const userIds = rows.map((r) => r.userId).filter(Boolean);
   let followingSet = new Set();
   let pendingSet = new Set();
+  let followsYouSet = new Set();
   if (userIds.length > 0) {
-    const followRows = await Follow.findAll({
-      where: {
-        follower_id: currentUserId,
-        following_id: { [Op.in]: userIds },
-        status: { [Op.in]: ['accepted', 'pending'] },
-        is_deleted: false,
-      },
-      attributes: ['following_id', 'status'],
-    }).catch(() => []);
+    const [followRows, incomingRows] = await Promise.all([
+      Follow.findAll({
+        where: {
+          follower_id: currentUserId,
+          following_id: { [Op.in]: userIds },
+          status: { [Op.in]: ['accepted', 'pending'] },
+          is_deleted: false,
+        },
+        attributes: ['following_id', 'status'],
+      }).catch(() => []),
+      Follow.findAll({
+        where: {
+          follower_id: { [Op.in]: userIds },
+          following_id: currentUserId,
+          status: 'accepted',
+          is_deleted: false,
+        },
+        attributes: ['follower_id'],
+      }).catch(() => []),
+    ]);
     for (const r of followRows) {
       const uid = Number(r.following_id);
       if (r.status === 'pending') {
@@ -533,13 +639,15 @@ export const discoverUsers = async (currentUserId, { query = '', page = 1, limit
         followingSet.add(uid);
       }
     }
+    followsYouSet = new Set(incomingRows.map((r) => Number(r.follower_id)));
   }
 
   return {
     total: count,
     page: safePage,
     limit: safeLimit,
-    totalPages: Math.ceil(count / safeLimit),
+    totalPages: Math.ceil(count / safeLimit) || 1,
+    hasMore: safePage * safeLimit < count,
     users: rows.map((u) => ({
       userId: Number(u.userId),
       userName: u.userName || '',
@@ -550,6 +658,7 @@ export const discoverUsers = async (currentUserId, { query = '', page = 1, limit
       bio: u.profile?.bio || null,
       isFollowing: followingSet.has(Number(u.userId)),
       isRequested: pendingSet.has(Number(u.userId)),
+      followsYou: followsYouSet.has(Number(u.userId)),
     })),
   };
 };
@@ -673,7 +782,8 @@ export const getIncomingFollowRequests = async (userId, { page = 1, limit = 20 }
     total: count,
     page: safePage,
     limit: safeLimit,
-    totalPages: Math.ceil(count / safeLimit),
+    totalPages: Math.ceil(count / safeLimit) || 1,
+    hasMore: safePage * safeLimit < count,
     requests: rows.map((r) => ({
       requestId: Number(r.id),
       status: r.status || 'pending',
@@ -717,7 +827,8 @@ export const getSentFollowRequests = async (userId, { page = 1, limit = 20 } = {
     total: count,
     page: safePage,
     limit: safeLimit,
-    totalPages: Math.ceil(count / safeLimit),
+    totalPages: Math.ceil(count / safeLimit) || 1,
+    hasMore: safePage * safeLimit < count,
     requests: rows.map((r) => ({
       requestId: Number(r.id),
       status: r.status || 'pending',

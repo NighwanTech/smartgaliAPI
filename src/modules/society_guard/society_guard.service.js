@@ -226,6 +226,7 @@ export const onboardGuard = async (societyId, actorUserId, data, meta = {}) => {
         body: `You have been authorized as a security guard for this society. Gate duty active.`,
         type: 'society_guard',
         societyId,
+        data: { societyId, targetRole: 'guard' },
       });
     } catch (_) {}
 
@@ -419,6 +420,7 @@ export const verifyGuard = async (id, societyId, actorUserId, meta = {}) => {
       body: 'Your identity document verification has been successfully approved by the society administrator.',
       type: 'society_guard',
       societyId,
+      data: { societyId, targetRole: 'guard' },
     });
   } catch (_) {}
 
@@ -459,6 +461,7 @@ export const rejectGuardVerification = async (id, societyId, reason, actorUserId
       body: `Your identity verification was rejected: ${reason || 'Please submit a clear document'}.`,
       type: 'society_guard',
       societyId,
+      data: { societyId, targetRole: 'guard' },
     });
   } catch (_) {}
 
@@ -613,6 +616,7 @@ export const assignGuardGateAndShift = async (societyId, actorUserId, data, meta
         body: `You have been assigned to ${gate.gate_name} for ${shift.shift_name}.`,
         type: 'society_guard',
         societyId,
+        data: { societyId, targetRole: 'guard' },
       });
     } catch (_) {}
 

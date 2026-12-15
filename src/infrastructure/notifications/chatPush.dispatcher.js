@@ -113,11 +113,23 @@ export const dispatchChatMessagePush = async ({
     if (already) continue;
 
     try {
+      const collapseTag = `chat_${chatId}`;
       const result = await chatPushDeps.sendToUser({
         userId,
         title: senderName,
         body,
         data,
+        android: {
+          collapseKey: collapseTag,
+          notification: {
+            tag: collapseTag,
+            channelId: 'chat_messages_channel',
+          },
+        },
+        apns: {
+          headers: { 'apns-collapse-id': collapseTag },
+          aps: { 'thread-id': collapseTag },
+        },
       });
       if (result.sent > 0 || result.reason === 'no_devices') {
         await chatPushDeps.cacheSet(userDedupeKey, { ok: true }, DEDUPE_TTL_SECONDS);

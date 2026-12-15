@@ -138,7 +138,15 @@ export const createReview = async ({ booking_id, rating, comment, photos = [], a
           type: 'service_review',
           title: 'New Service Review Received',
           message: `You received a ${rating}-star review: "${comment.slice(0, 80)}..."`,
-          data: { target: 'review', reviewId: Number(review.id), bookingId: Number(booking_id) },
+          data: {
+            target: 'review',
+            reviewId: Number(review.id),
+            bookingId: Number(booking_id),
+            providerId: Number(providerId),
+            isProvider: true,
+            profileRole: 'provider',
+            targetRole: 'provider',
+          },
           preferenceKey: 'booking_requests',
           sendPush: true,
         });

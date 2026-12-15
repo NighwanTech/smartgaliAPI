@@ -615,6 +615,9 @@ export const reviewSubcategoryRequest = async (requestId, { status, review_note,
         status,
         subcategoryId: resolvedSubcategoryId,
         categoryName: req.category?.serviceCategoryName,
+        isProvider: true,
+        profileRole: 'provider',
+        targetRole: 'provider',
       },
     });
   } catch (err) {

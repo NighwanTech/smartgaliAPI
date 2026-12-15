@@ -37,7 +37,12 @@ export const createPoll = async (communityId, userId, { question, options, expir
       event_type: OUTBOX_EVENT_TYPES.COMMUNITY_POLL_CREATED || 'community.poll_created',
       aggregate_type: OUTBOX_AGGREGATE_TYPES.COMMUNITY || 'community',
       aggregate_id: String(poll.id),
-      payload: { communityId: Number(communityId), pollId: Number(poll.id), userId: Number(userId) },
+      payload: {
+        communityId: Number(communityId),
+        pollId: Number(poll.id),
+        question: poll.question,
+        userId: Number(userId),
+      },
     }, { transaction });
 
     await logCommunityAudit({

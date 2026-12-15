@@ -1,5 +1,7 @@
 import { Op, fn, col } from 'sequelize';
 import WebsiteLead, { WEBSITE_LEAD_STATUSES } from './website_lead.model.js';
+import User from '../user/user.model.js';
+import { emitNotification } from '../notification/notification.service.js';
 
 let syncPromise = null;
 
@@ -185,7 +187,30 @@ export async function createWebsiteLead(payload, { source = 'website_demo_form',
     updated_at: now,
   });
 
-  return serializeWebsiteLead(created);
+  const serialized = serializeWebsiteLead(created);
+  setImmediate(async () => {
+    try {
+      const admins = await User.findAll({
+        where: { userRole: { [Op.in]: ['admin', 'super_admin'] }, is_active: true, is_deleted: false },
+        attributes: ['userId'],
+        limit: 25,
+      });
+      await Promise.all(admins.map((a) => emitNotification({
+        recipientId: a.userId,
+        actorId: createdBy || null,
+        type: 'website_lead',
+        title: `New Website Enquiry: ${serialized.name || serialized.email || 'Lead'}`,
+        message: serialized.message || `New demo/contact lead from ${serialized.city || 'website'}.`,
+        data: {
+          leadId: serialized.id,
+          target: 'website_lead',
+          targetRole: 'admin',
+        },
+        sendPush: true,
+      })));
+    } catch (_) {}
+  });
+  return serialized;
 }
 
 export async function listWebsiteLeads({ page = 1, limit = 25, status = 'all', search = '' } = {}) {
