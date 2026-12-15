@@ -141,6 +141,26 @@ const BusinessProfile = sequelize.define(
       allowNull: false,
       defaultValue: true,
     },
+    auto_accept_orders: {
+      type: DataTypes.BOOLEAN,
+      allowNull: false,
+      defaultValue: false,
+    },
+    cod_enabled: {
+      type: DataTypes.BOOLEAN,
+      allowNull: false,
+      defaultValue: true,
+    },
+    sound_alerts: {
+      type: DataTypes.BOOLEAN,
+      allowNull: false,
+      defaultValue: true,
+    },
+    low_stock_alerts: {
+      type: DataTypes.BOOLEAN,
+      allowNull: false,
+      defaultValue: true,
+    },
     // Enterprise Seller Onboarding & KYC Identity Columns
     owner_name: {
       type: DataTypes.STRING(150),

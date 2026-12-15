@@ -10,6 +10,8 @@ import BusinessSearchLog from '../business_category/business_search_log.model.js
 import BusinessAnalyticsEvent from './business_analytics_event.model.js';
 import BusinessDailyMetric from './business_daily_metric.model.js';
 import BusinessLead, { LEAD_STATUSES } from './business_lead.model.js';
+import User from '../user/user.model.js';
+import { getIO } from '../../socket.js';
 import { emitNotification } from '../notification/notification.service.js';
 import {
   EVENT_CONFIG_MAP,
@@ -508,6 +510,89 @@ export const getBusinessStorefrontAnalytics = async (
 /**
  * Persistent Leads API backing BusinessLeadsScreen + Dashboard Enquiries count.
  */
+const digitsLast10 = (rawPhone) => {
+  const digits = String(rawPhone || '').replace(/\D/g, '');
+  if (digits.length < 10) return null;
+  return digits.slice(-10);
+};
+
+const resolveUsersByPhoneList = async (phones = []) => {
+  const map = new Map();
+  try {
+    const unique10 = [...new Set(phones.map(digitsLast10).filter(Boolean))];
+    if (unique10.length === 0) return map;
+    const candidates = [
+      ...new Set(unique10.flatMap((d) => [d, `+91${d}`, `91${d}`, `0${d}`])),
+    ];
+    const users = await User.findAll({
+      where: {
+        is_deleted: false,
+        [Op.or]: [
+          { phone: { [Op.in]: candidates } },
+          ...unique10.map((d) => ({ phone: { [Op.like]: `%${d}` } })),
+        ],
+      },
+      attributes: ['userId', 'userName', 'phone'],
+    });
+    for (const u of users) {
+      const plain = u.toJSON ? u.toJSON() : u;
+      const d10 = digitsLast10(plain.phone);
+      if (d10 && !map.has(d10)) {
+        map.set(d10, plain);
+      }
+    }
+  } catch (_) {}
+  return map;
+};
+
+const formatBusinessLead = (leadInst, phoneUserMap = null) => {
+  if (!leadInst) return null;
+  const r = leadInst.toJSON ? leadInst.toJSON() : { ...leadInst };
+  const phoneKey = digitsLast10(r.customer_phone ?? r.customerPhone);
+  const matchedUser = !r.customer_user_id && phoneKey && phoneUserMap ? phoneUserMap.get(phoneKey) : null;
+  const resolvedCustomerUserId =
+    r.customer_user_id != null
+      ? Number(r.customer_user_id)
+      : matchedUser?.userId != null
+        ? Number(matchedUser.userId)
+        : null;
+  const created = r.created_at ?? r.createdAt ?? new Date();
+  return {
+    ...r,
+    id: r.id,
+    business_id: Number(r.business_id),
+    businessId: Number(r.business_id),
+    customer_user_id: resolvedCustomerUserId,
+    customerUserId: resolvedCustomerUserId,
+    customer_name: r.customer_name || matchedUser?.userName || 'Resident Customer',
+    customerName: r.customer_name || matchedUser?.userName || 'Resident Customer',
+    customer_phone: r.customer_phone || '',
+    customerPhone: r.customer_phone || '',
+    inquiry_type: r.inquiry_type || 'General Enquiry',
+    inquiryType: r.inquiry_type || 'General Enquiry',
+    message: r.message || '',
+    status: String(r.status || 'NEW').toUpperCase(),
+    created_at: created,
+    createdAt: created,
+  };
+};
+
+const emitLeadSocketEvent = (eventName, leadPayload, ownerUserId = null) => {
+  try {
+    const io = getIO();
+    if (!io || !leadPayload) return;
+    const bizId = leadPayload.business_id ?? leadPayload.businessId;
+    if (bizId) {
+      io.to(`business_${bizId}`).emit(eventName, leadPayload);
+      io.to(`business:${bizId}`).emit(eventName, leadPayload);
+    }
+    if (ownerUserId) {
+      io.to(`user_${ownerUserId}`).emit(eventName, leadPayload);
+      io.to(`user:${ownerUserId}`).emit(eventName, leadPayload);
+    }
+  } catch (_) {}
+};
+
 export const createBusinessLead = async (payload, viewerUserId = null) => {
   await ensureBusinessAnalyticsTables();
 
@@ -528,25 +613,33 @@ export const createBusinessLead = async (payload, viewerUserId = null) => {
     throw err;
   }
 
+  const phoneClean = String(payload?.customerPhone ?? payload?.customer_phone ?? '').trim().slice(0, 30);
+  let resolvedUserId = viewerUserId ? Number(viewerUserId) : Number(payload?.customerUserId ?? payload?.customer_user_id ?? 0) || null;
+  if (!resolvedUserId && phoneClean) {
+    const userMap = await resolveUsersByPhoneList([phoneClean]);
+    const matched = userMap.get(digitsLast10(phoneClean));
+    if (matched?.userId) resolvedUserId = Number(matched.userId);
+  }
+
   const clientRef = payload?.client_ref || payload?.id || null;
   if (clientRef) {
     const existing = await BusinessLead.findOne({
       where: { client_ref: String(clientRef).slice(0, 80), business_id: businessId, is_deleted: false },
     });
-    if (existing) return existing;
+    if (existing) return formatBusinessLead(existing);
   }
 
   const created = await BusinessLead.create({
     client_ref: clientRef ? String(clientRef).slice(0, 80) : null,
     business_id: businessId,
-    customer_user_id: viewerUserId ? Number(viewerUserId) : null,
+    customer_user_id: resolvedUserId,
     customer_name: String(payload?.customerName ?? payload?.customer_name ?? 'Resident Customer').trim().slice(0, 150),
-    customer_phone: String(payload?.customerPhone ?? payload?.customer_phone ?? '').trim().slice(0, 30),
+    customer_phone: phoneClean,
     inquiry_type: String(payload?.inquiryType ?? payload?.inquiry_type ?? 'General Enquiry').trim().slice(0, 80),
     message: String(payload?.message ?? '').trim(),
     status: 'NEW',
     source: normalizeEventSource(payload?.source),
-    created_by: viewerUserId ? Number(viewerUserId) : null,
+    created_by: resolvedUserId,
     created_at: new Date(),
   });
 
@@ -560,8 +653,11 @@ export const createBusinessLead = async (payload, viewerUserId = null) => {
         session_key: clientRef || `lead:${created.id}`,
       },
     ],
-    viewerUserId,
+    viewerUserId: resolvedUserId,
   }).catch(() => {});
+
+  const formattedLead = formatBusinessLead(created);
+  emitLeadSocketEvent('lead:created', formattedLead, business.userId || null);
 
   // Emit real-time & persistent Business Owner notification
   if (business.userId) {
@@ -571,7 +667,7 @@ export const createBusinessLead = async (payload, viewerUserId = null) => {
     const phonePart = created.customer_phone ? ` (${created.customer_phone})` : '';
     await emitNotification({
       recipientId: business.userId,
-      actorId: viewerUserId,
+      actorId: resolvedUserId,
       allowSelf: true,
       type: 'business_lead',
       title: `New Customer Enquiry: ${created.customer_name}`,
@@ -582,6 +678,7 @@ export const createBusinessLead = async (payload, viewerUserId = null) => {
         businessId,
         businessName: business.businessName || null,
         leadId: created.id,
+        customerUserId: resolvedUserId,
         customerName: created.customer_name,
         customerPhone: created.customer_phone || null,
         inquiryType: created.inquiry_type,
@@ -593,16 +690,21 @@ export const createBusinessLead = async (payload, viewerUserId = null) => {
     }).catch(() => {});
   }
 
-  return created;
+  return formattedLead;
 };
 
 export const listBusinessLeads = async (businessId) => {
   await ensureBusinessAnalyticsTables();
-  return BusinessLead.findAll({
+  const rows = await BusinessLead.findAll({
     where: { business_id: Number(businessId), is_deleted: false },
     order: [['created_at', 'DESC'], ['id', 'DESC']],
     limit: 100,
   });
+  const missingPhones = rows
+    .filter((r) => !r.customer_user_id && r.customer_phone)
+    .map((r) => r.customer_phone);
+  const userMap = await resolveUsersByPhoneList(missingPhones);
+  return rows.map((row) => formatBusinessLead(row, userMap));
 };
 
 export const updateBusinessLeadStatus = async (leadId, newStatus, ownerUserId = null) => {
@@ -623,16 +725,18 @@ export const updateBusinessLeadStatus = async (leadId, newStatus, ownerUserId = 
     throw err;
   }
 
+  let bizOwnerUserId = ownerUserId ? Number(ownerUserId) : null;
   if (ownerUserId) {
     const biz = await BusinessProfile.findOne({
       where: { id: lead.business_id, userId: ownerUserId, is_deleted: false },
-      attributes: ['id'],
+      attributes: ['id', 'userId'],
     });
     if (!biz) {
       const err = new Error('Access denied for this lead');
       err.statusCode = 403;
       throw err;
     }
+    bizOwnerUserId = Number(biz.userId);
   }
 
   lead.status = normalized;
@@ -640,7 +744,12 @@ export const updateBusinessLeadStatus = async (leadId, newStatus, ownerUserId = 
   await lead.save();
 
   await cacheDelPattern(`analytics:biz:${lead.business_id}:*`).catch(() => {});
-  return lead;
+  const userMap = !lead.customer_user_id && lead.customer_phone
+    ? await resolveUsersByPhoneList([lead.customer_phone])
+    : null;
+  const formatted = formatBusinessLead(lead, userMap);
+  emitLeadSocketEvent('lead:updated', formatted, bizOwnerUserId);
+  return formatted;
 };
 
 export const updateBusinessLead = async (leadId, payload = {}, ownerUserId = null) => {
@@ -653,16 +762,18 @@ export const updateBusinessLead = async (leadId, payload = {}, ownerUserId = nul
     err.statusCode = 404;
     throw err;
   }
+  let bizOwnerUserId = ownerUserId ? Number(ownerUserId) : null;
   if (ownerUserId) {
     const biz = await BusinessProfile.findOne({
       where: { id: lead.business_id, userId: ownerUserId, is_deleted: false },
-      attributes: ['id'],
+      attributes: ['id', 'userId'],
     });
     if (!biz) {
       const err = new Error('Access denied for this lead');
       err.statusCode = 403;
       throw err;
     }
+    bizOwnerUserId = Number(biz.userId);
   }
   if (payload.status !== undefined) {
     const normalized = String(payload.status).trim().toUpperCase();
@@ -683,7 +794,12 @@ export const updateBusinessLead = async (leadId, payload = {}, ownerUserId = nul
   lead.updatedAt = new Date();
   await lead.save();
   await cacheDelPattern(`analytics:biz:${lead.business_id}:*`).catch(() => {});
-  return lead;
+  const userMap = !lead.customer_user_id && lead.customer_phone
+    ? await resolveUsersByPhoneList([lead.customer_phone])
+    : null;
+  const formatted = formatBusinessLead(lead, userMap);
+  emitLeadSocketEvent('lead:updated', formatted, bizOwnerUserId);
+  return formatted;
 };
 
 export const deleteBusinessLead = async (leadId, ownerUserId = null) => {

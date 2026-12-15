@@ -182,6 +182,64 @@ export const updateProfile = async (req, res, next) => {
   }
 };
 
+export const getMySettings = async (req, res, next) => {
+  try {
+    const userId = req.user?.id || req.user?.userId;
+    if (!userId) {
+      return errorResponse(res, 401, 'Authentication required');
+    }
+    const settings = await businessProfileService.getStoreSettingsByUserId(userId);
+    if (!settings) {
+      return errorResponse(res, 404, 'Business profile not found');
+    }
+    return successResponse(res, 200, 'Store settings fetched successfully', settings);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const updateMySettings = async (req, res, next) => {
+  try {
+    const userId = req.user?.id || req.user?.userId;
+    if (!userId) {
+      return errorResponse(res, 401, 'Authentication required');
+    }
+    const profile = await businessProfileService.getProfileByUserId(userId);
+    if (!profile) {
+      return errorResponse(res, 404, 'Business profile not found');
+    }
+    const settings = await businessProfileService.updateStoreSettings(profile.id, req.body || {}, userId);
+    return successResponse(res, 200, 'Store settings updated successfully', settings);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getStoreSettings = async (req, res, next) => {
+  try {
+    const settings = await businessProfileService.getStoreSettings(req.params.id);
+    if (!settings) {
+      return errorResponse(res, 404, 'Business profile not found');
+    }
+    return successResponse(res, 200, 'Store settings fetched successfully', settings);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const updateStoreSettings = async (req, res, next) => {
+  try {
+    const userId = req.user?.id || req.user?.userId || null;
+    const settings = await businessProfileService.updateStoreSettings(req.params.id, req.body || {}, userId);
+    if (!settings) {
+      return errorResponse(res, 404, 'Business profile not found');
+    }
+    return successResponse(res, 200, 'Store settings updated successfully', settings);
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const getBusinessCoverage = async (req, res, next) => {
   try {
     const coverage = await businessProfileService.getBusinessCoverage(req.params.id);

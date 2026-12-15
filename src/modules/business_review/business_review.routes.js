@@ -1,6 +1,6 @@
 import express from 'express';
 import * as businessReviewController from './business_review.controller.js';
-import { optionalAuthenticate } from '../../middleware/auth.middleware.js';
+import { authenticate, optionalAuthenticate } from '../../middleware/auth.middleware.js';
 
 const router = express.Router();
 
@@ -55,9 +55,9 @@ router.post('/', optionalAuthenticate, businessReviewController.createReview);
  *       200:
  *         description: A list of business reviews
  */
-router.get('/', businessReviewController.getAllReviews);
+router.get('/', optionalAuthenticate, businessReviewController.getAllReviews);
 
-router.get('/business/:businessId', businessReviewController.getReviewsByBusiness);
+router.get('/business/:businessId', optionalAuthenticate, businessReviewController.getReviewsByBusiness);
 
 /**
  * @swagger
@@ -77,7 +77,7 @@ router.get('/business/:businessId', businessReviewController.getReviewsByBusines
  *       404:
  *         description: Business review not found
  */
-router.get('/:id', businessReviewController.getReviewById);
+router.get('/:id', optionalAuthenticate, businessReviewController.getReviewById);
 
 /**
  * @swagger
@@ -110,7 +110,9 @@ router.get('/:id', businessReviewController.getReviewById);
  *       404:
  *         description: Business review not found
  */
-router.put('/:id', businessReviewController.updateReview);
+router.put('/:id', authenticate, businessReviewController.updateReview);
+router.patch('/:id', authenticate, businessReviewController.updateReview);
+router.post('/:id/reply', authenticate, businessReviewController.replyToReview);
 
 /**
  * @swagger
@@ -140,6 +142,6 @@ router.put('/:id', businessReviewController.updateReview);
  *       404:
  *         description: Business review not found
  */
-router.delete('/:id', businessReviewController.deleteReview);
+router.delete('/:id', authenticate, businessReviewController.deleteReview);
 
 export default router;

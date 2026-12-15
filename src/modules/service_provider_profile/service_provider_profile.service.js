@@ -782,6 +782,88 @@ const resolveProviderPayoutAccountLabel = (profile, paymentMode) => {
   return 'Bank / UPI Payout Pending Setup';
 };
 
+const ACTIVE_BOOKING_STATUSES = new Set([
+  'confirmed',
+  'accepted',
+  'scheduled',
+  'on_the_way',
+  'started',
+  'in_progress',
+]);
+
+const IN_EXECUTION_STATUSES = new Set([
+  'on_the_way',
+  'started',
+  'in_progress',
+]);
+
+const PENDING_BOOKING_STATUSES = new Set([
+  'pending',
+  'requested',
+  'reschedule_requested',
+]);
+
+const CANCELLED_BOOKING_STATUSES = new Set([
+  'cancelled',
+  'rejected',
+  'declined',
+]);
+
+const computeBookingFinancials = (b, fallbackCommissionPercent = 10.0) => {
+  const snap = b.price_snapshot && typeof b.price_snapshot === 'object' ? b.price_snapshot : null;
+  const grossAmount = roundCurrency(
+    b.amount != null ? Number(b.amount) : (snap?.customer_payable ?? snap?.final_amount_charged ?? 0),
+  );
+  const subtotalAmount = roundCurrency(
+    snap?.subtotal != null ? Number(snap.subtotal) : grossAmount,
+  );
+  const baseServiceAmount = roundCurrency(
+    snap?.base_service_amount != null ? Number(snap.base_service_amount) : subtotalAmount,
+  );
+  const effectiveServiceAmount = roundCurrency(
+    snap?.effective_service_amount != null ? Number(snap.effective_service_amount) : baseServiceAmount,
+  );
+  const addonsAmount = roundCurrency(snap?.addons_amount ?? 0);
+  const materialCharge = roundCurrency(snap?.material_charge ?? 0);
+  const platformFee = roundCurrency(snap?.platform_fee ?? 0);
+  const taxRatePercent = roundCurrency(snap?.tax_rate_percent ?? 0);
+  const taxAmount = roundCurrency(snap?.tax_amount ?? snap?.gst_amount ?? 0);
+  const discountAmount = roundCurrency(snap?.discount_amount ?? 0);
+  const deductionsAmount = roundCurrency(snap?.applicable_deductions ?? 0);
+  const commissionAmount = roundCurrency(
+    snap?.platform_commission != null
+      ? Number(snap.platform_commission)
+      : subtotalAmount * (Number(fallbackCommissionPercent) / 100),
+  );
+  const paymentMode = String(b.payment_mode || 'cod').toLowerCase().trim();
+  const paymentStatus = String(b.payment_status || 'pending').toLowerCase().trim();
+  const isRefunded = paymentStatus === 'refunded';
+  const rawNetPayout = snap?.provider_earnings != null
+    ? Number(snap.provider_earnings)
+    : Math.max(0, subtotalAmount - commissionAmount - deductionsAmount);
+  const netPayout = isRefunded ? 0.0 : roundCurrency(rawNetPayout);
+
+  return {
+    snap,
+    grossAmount,
+    subtotalAmount,
+    baseServiceAmount,
+    effectiveServiceAmount,
+    addonsAmount,
+    materialCharge,
+    platformFee,
+    taxRatePercent,
+    taxAmount,
+    discountAmount,
+    deductionsAmount,
+    commissionAmount,
+    paymentMode,
+    paymentStatus,
+    isRefunded,
+    netPayout,
+  };
+};
+
 export const getMyOverviewStats = async (userId) => {
   const profile = await getOrCreateProviderProfile(userId);
 
@@ -791,41 +873,49 @@ export const getMyOverviewStats = async (userId) => {
 
   const bookings = await ServiceBooking.findAll({
     where: { provider_id: profile.id, is_deleted: false },
-    attributes: ['id', 'status', 'amount', 'price_snapshot'],
+    attributes: ['id', 'status', 'amount', 'price_snapshot', 'payment_mode', 'payment_status'],
   });
 
   const governance = await getLiveBookingGovernance().catch(() => ({ platform_commission_percent: 10.0 }));
-  const fallbackCommRate = Number(governance?.platform_commission_percent ?? 10.0) / 100;
+  const fallbackCommissionPercent = Number(governance?.platform_commission_percent ?? 10.0);
 
   let pendingBookings = 0;
   let upcomingBookings = 0;
+  let activeBookings = 0;
   let completedBookings = 0;
+  let cancelledBookings = 0;
   let earnings = 0.0;
   let netEarnings = 0.0;
 
   for (const b of bookings) {
-    const s = String(b.status || '').toLowerCase();
-    if (s === 'pending' || s === 'requested') {
+    const s = String(b.status || '').toLowerCase().trim();
+    if (PENDING_BOOKING_STATUSES.has(s)) {
       pendingBookings++;
-    } else if (s === 'confirmed' || s === 'accepted' || s === 'scheduled' || s === 'on_the_way' || s === 'started' || s === 'in_progress') {
+    } else if (ACTIVE_BOOKING_STATUSES.has(s)) {
       upcomingBookings++;
+      if (IN_EXECUTION_STATUSES.has(s)) {
+        activeBookings++;
+      }
     } else if (s === 'completed') {
       completedBookings++;
-      const gross = Number(b.amount) || 0.0;
-      const snap = b.price_snapshot;
-      const net = snap?.provider_earnings != null
-        ? Number(snap.provider_earnings)
-        : roundCurrency(Math.max(0, gross - gross * fallbackCommRate));
-      earnings += gross;
-      netEarnings += net;
+      const fin = computeBookingFinancials(b, fallbackCommissionPercent);
+      if (!fin.isRefunded) {
+        earnings += fin.grossAmount;
+      }
+      netEarnings += fin.netPayout;
+    } else if (CANCELLED_BOOKING_STATUSES.has(s)) {
+      cancelledBookings++;
     }
   }
 
   return {
     totalServices,
+    totalBookings: bookings.length,
     pendingBookings,
     upcomingBookings,
+    activeBookings,
     completedBookings,
+    cancelledBookings,
     rating: Number(profile.rating || 0.0),
     earnings: roundCurrency(earnings),
     netEarnings: roundCurrency(netEarnings),
@@ -896,54 +986,59 @@ export const getMyEarnings = async (userId, query = {}) => {
 
   const enrichedTransactions = [];
   const bookingRecordsWithPeriodParts = [];
+  const liveCounts = {
+    totalBookings: allBookings.length,
+    completedBookings: 0,
+    activeBookings: 0,
+    inExecutionBookings: 0,
+    pendingBookings: 0,
+    cancelledBookings: 0,
+  };
 
   for (const b of allBookings) {
     const statusNorm = String(b.status || '').toLowerCase().trim();
     const isCompleted = statusNorm === 'completed';
+    if (isCompleted) {
+      liveCounts.completedBookings++;
+    } else if (ACTIVE_BOOKING_STATUSES.has(statusNorm)) {
+      liveCounts.activeBookings++;
+      if (IN_EXECUTION_STATUSES.has(statusNorm)) {
+        liveCounts.inExecutionBookings++;
+      }
+    } else if (PENDING_BOOKING_STATUSES.has(statusNorm)) {
+      liveCounts.pendingBookings++;
+    } else if (CANCELLED_BOOKING_STATUSES.has(statusNorm)) {
+      liveCounts.cancelledBookings++;
+    }
+
     const activityRawDate = isCompleted
       ? (b.completed_at || b.paid_at || b.updatedAt || b.scheduled_at || b.created_at)
-      : (b.scheduled_at || b.created_at);
+      : (b.updatedAt || b.scheduled_at || b.created_at);
     const activityParts = parseIstDateParts(activityRawDate);
 
     bookingRecordsWithPeriodParts.push({ booking: b, statusNorm, parts: activityParts });
 
     if (!isCompleted) continue;
 
-    const snap = b.price_snapshot && typeof b.price_snapshot === 'object' ? b.price_snapshot : null;
-    const grossAmount = roundCurrency(
-      b.amount != null ? Number(b.amount) : (snap?.customer_payable ?? snap?.final_amount_charged ?? 0)
-    );
-    const subtotalAmount = roundCurrency(
-      snap?.subtotal != null ? Number(snap.subtotal) : grossAmount
-    );
-    const baseServiceAmount = roundCurrency(
-      snap?.base_service_amount != null ? Number(snap.base_service_amount) : subtotalAmount
-    );
-    const effectiveServiceAmount = roundCurrency(
-      snap?.effective_service_amount != null ? Number(snap.effective_service_amount) : baseServiceAmount
-    );
-    const addonsAmount = roundCurrency(snap?.addons_amount ?? 0);
-    const materialCharge = roundCurrency(snap?.material_charge ?? 0);
-    const platformFee = roundCurrency(snap?.platform_fee ?? 0);
-    const taxRatePercent = roundCurrency(snap?.tax_rate_percent ?? 0);
-    const taxAmount = roundCurrency(snap?.tax_amount ?? snap?.gst_amount ?? 0);
-    const discountAmount = roundCurrency(snap?.discount_amount ?? 0);
-    const deductionsAmount = roundCurrency(snap?.applicable_deductions ?? 0);
-
-    const commissionAmount = roundCurrency(
-      snap?.platform_commission != null
-        ? Number(snap.platform_commission)
-        : subtotalAmount * (fallbackCommissionPercent / 100)
-    );
-
-    const paymentMode = String(b.payment_mode || 'cod').toLowerCase().trim();
-    const paymentStatus = String(b.payment_status || 'pending').toLowerCase().trim();
-    const isRefunded = paymentStatus === 'refunded';
-
-    const rawNetPayout = snap?.provider_earnings != null
-      ? Number(snap.provider_earnings)
-      : Math.max(0, subtotalAmount - commissionAmount - deductionsAmount);
-    const netPayout = isRefunded ? 0.0 : roundCurrency(rawNetPayout);
+    const {
+      snap,
+      grossAmount,
+      subtotalAmount,
+      baseServiceAmount,
+      effectiveServiceAmount,
+      addonsAmount,
+      materialCharge,
+      platformFee,
+      taxRatePercent,
+      taxAmount,
+      discountAmount,
+      deductionsAmount,
+      commissionAmount,
+      paymentMode,
+      paymentStatus,
+      isRefunded,
+      netPayout,
+    } = computeBookingFinancials(b, fallbackCommissionPercent);
 
     let txStatus = 'settled';
     let settlementLabel = 'Cash Collected (COD)';
@@ -1041,7 +1136,14 @@ export const getMyEarnings = async (userId, query = {}) => {
 
   const buildPeriodSummary = (periodKey) => {
     const periodTxns = enrichedTransactions.filter((tx) => isInPeriod(tx._parts, periodKey));
-    const periodBookings = bookingRecordsWithPeriodParts.filter((row) => isInPeriod(row.parts, periodKey));
+    const periodBookings = bookingRecordsWithPeriodParts.filter((row) => {
+      if (periodKey === 'all') return true;
+      // Live in-execution jobs belong to Today's active workload even if originally scheduled earlier
+      if (periodKey === 'today' && IN_EXECUTION_STATUSES.has(row.statusNorm)) {
+        return true;
+      }
+      return isInPeriod(row.parts, periodKey);
+    });
 
     let completedBookings = 0;
     let activeBookings = 0;
@@ -1052,26 +1154,37 @@ export const getMyEarnings = async (userId, query = {}) => {
       const s = row.statusNorm;
       if (s === 'completed') {
         completedBookings++;
-      } else if (['confirmed', 'accepted', 'scheduled', 'on_the_way', 'started', 'in_progress'].includes(s)) {
+      } else if (ACTIVE_BOOKING_STATUSES.has(s)) {
         activeBookings++;
-      } else if (['pending', 'requested', 'reschedule_requested'].includes(s)) {
+      } else if (PENDING_BOOKING_STATUSES.has(s)) {
         pendingBookings++;
-      } else if (['cancelled', 'rejected', 'declined'].includes(s)) {
+      } else if (CANCELLED_BOOKING_STATUSES.has(s)) {
         cancelledBookings++;
       }
     }
 
     const netEarnings = roundCurrency(periodTxns.reduce((sum, tx) => sum + tx.net_payout, 0));
-    const grossAmount = roundCurrency(periodTxns.reduce((sum, tx) => sum + tx.gross_amount, 0));
-    const subtotalAmount = roundCurrency(periodTxns.reduce((sum, tx) => sum + tx.subtotal_amount, 0));
-    const commissionAmount = roundCurrency(periodTxns.reduce((sum, tx) => sum + tx.commission_amount, 0));
-    const taxAmount = roundCurrency(periodTxns.reduce((sum, tx) => sum + tx.tax_amount, 0));
-    const platformFeeAmount = roundCurrency(periodTxns.reduce((sum, tx) => sum + tx.platform_fee, 0));
+    const grossAmount = roundCurrency(
+      periodTxns.filter((tx) => tx.status !== 'refunded').reduce((sum, tx) => sum + tx.gross_amount, 0),
+    );
+    const subtotalAmount = roundCurrency(
+      periodTxns.filter((tx) => tx.status !== 'refunded').reduce((sum, tx) => sum + tx.subtotal_amount, 0),
+    );
+    const commissionAmount = roundCurrency(
+      periodTxns.filter((tx) => tx.status !== 'refunded').reduce((sum, tx) => sum + tx.commission_amount, 0),
+    );
+    const taxAmount = roundCurrency(
+      periodTxns.filter((tx) => tx.status !== 'refunded').reduce((sum, tx) => sum + tx.tax_amount, 0),
+    );
+    const platformFeeAmount = roundCurrency(
+      periodTxns.filter((tx) => tx.status !== 'refunded').reduce((sum, tx) => sum + tx.platform_fee, 0),
+    );
     const settledAmount = roundCurrency(periodTxns.filter((tx) => tx.status === 'settled').reduce((sum, tx) => sum + tx.net_payout, 0));
     const pendingSettlementAmount = roundCurrency(periodTxns.filter((tx) => tx.status === 'pending').reduce((sum, tx) => sum + tx.net_payout, 0));
     const codCollectedAmount = roundCurrency(periodTxns.filter((tx) => tx.payment_mode === 'cod' && tx.status !== 'refunded').reduce((sum, tx) => sum + tx.net_payout, 0));
     const onlinePaidAmount = roundCurrency(periodTxns.filter((tx) => tx.payment_mode !== 'cod' && tx.payment_status === 'paid').reduce((sum, tx) => sum + tx.net_payout, 0));
-    const avgOrderValue = periodTxns.length > 0 ? roundCurrency(netEarnings / periodTxns.length) : 0;
+    const paidTxCount = periodTxns.filter((tx) => tx.status !== 'refunded').length;
+    const avgOrderValue = paidTxCount > 0 ? roundCurrency(netEarnings / paidTxCount) : 0;
 
     return {
       period: periodKey,
@@ -1085,6 +1198,8 @@ export const getMyEarnings = async (userId, query = {}) => {
       completedBookings,
       activeBookings,
       pendingBookings,
+      liveActiveBookings: liveCounts.activeBookings,
+      livePendingBookings: liveCounts.pendingBookings,
       cancelledBookings,
       transactionsCount: periodTxns.length,
       avgOrderValue,
@@ -1243,6 +1358,7 @@ export const getMyEarnings = async (userId, query = {}) => {
     payoutAccountSummary: resolveProviderPayoutAccountLabel(profile, 'online'),
     period: normalizedPeriod,
     periodSummary: summaries[normalizedPeriod],
+    liveCounts,
     summaries,
     trends: buildTrends(),
     transactions: cleanTransactions.slice(offsetNum, offsetNum + limitNum),

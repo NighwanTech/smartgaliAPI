@@ -361,6 +361,8 @@ const evaluateCartOrder = async (
   }
 
   const pm = normalizePaymentMode(rawPaymentMode);
+  const codEnabled = businessPlain.cod_enabled !== false;
+  const autoAcceptOrders = Boolean(businessPlain.auto_accept_orders);
   const queryLoc = businessCoverageService.parseLocationQuery(payload);
   const coverageData = await businessCoverageService.getBusinessCoverage(business.id);
   const shopEval = businessCoverageService.evaluateBusinessMatch(
@@ -373,6 +375,15 @@ const evaluateCartOrder = async (
   const blockingIssues = [];
   if (!isStoreOpen) {
     blockingIssues.push(`${storeName} is currently closed and not accepting orders.`);
+  }
+  if (pm.db === 'cod' && !codEnabled) {
+    const codMsg = `Cash on Delivery (COD) is currently disabled by ${storeName}. Please pay online.`;
+    if (strict) {
+      const err = new Error(codMsg);
+      err.statusCode = 400;
+      throw err;
+    }
+    blockingIssues.push(codMsg);
   }
   if (queryLoc.hasLocationFilter && deliveryType === 'home_delivery' && !shopEval.matched) {
     const msg = `${storeName} does not deliver to your selected location.`;
@@ -828,6 +839,8 @@ const evaluateCartOrder = async (
     business_name: storeName,
     business_logo: businessPlain.logo_url || null,
     is_store_open: isStoreOpen,
+    cod_enabled: codEnabled,
+    auto_accept_orders: autoAcceptOrders,
     delivery_type: deliveryType,
     payment_mode: pm.display,
     payment_mode_code: pm.db,
@@ -923,12 +936,16 @@ export const createOrder = async (payload, currentUser) => {
       reserveCustomerName: customerName.trim(),
     });
 
-    const initialTimeline = [
-      buildTimelineEntry(
-        'new',
-        `${evaluated.pm.display} • ${deliveryType === 'store_pickup' ? 'Store Pickup' : 'Home Delivery'}${payload.razorpay_payment_id ? ` • Ref: ${payload.razorpay_payment_id}` : ''}`
-      ),
-    ];
+    const autoAccept = Boolean(evaluated.businessPlain?.auto_accept_orders);
+    const initialStatus = autoAccept ? 'preparing' : 'new';
+    const baseNote = `${evaluated.pm.display} • ${deliveryType === 'store_pickup' ? 'Store Pickup' : 'Home Delivery'}${payload.razorpay_payment_id ? ` • Ref: ${payload.razorpay_payment_id}` : ''}`;
+    const initialTimeline = autoAccept
+      ? [
+          buildTimelineEntry('new', baseNote),
+          buildTimelineEntry('accepted', 'Order automatically accepted by store settings'),
+          buildTimelineEntry('preparing', 'Store started preparing your order'),
+        ]
+      : [buildTimelineEntry('new', baseNote)];
 
     const paymentStatus = evaluated.pm.db === 'cod' ? 'pending' : 'paid';
 
@@ -950,7 +967,7 @@ export const createOrder = async (payload, currentUser) => {
         razorpay_order_id: payload.razorpay_order_id || null,
         razorpay_payment_id: payload.razorpay_payment_id || null,
         razorpay_signature: payload.razorpay_signature || null,
-        status: 'new',
+        status: initialStatus,
         subtotal: evaluated.subtotal,
         delivery_fee: evaluated.delivery_fee,
         packaging_fee: evaluated.packaging_fee,
@@ -994,7 +1011,7 @@ export const createOrder = async (payload, currentUser) => {
     });
     const formatted = formatOrder(created);
 
-    // Enterprise Real-Time Socket Notification
+    // Enterprise Real-Time Socket & Notification Dispatch
     try {
       const io = getIO();
       if (io) {
@@ -1005,24 +1022,86 @@ export const createOrder = async (payload, currentUser) => {
         if (created?.business?.userId) {
           io.to(`user:${created.business.userId}`).emit('order:new_order', formatted);
           io.to(`user_${created.business.userId}`).emit('order:new_order', formatted);
-          emitNotification({
-            recipientId: created.business.userId,
-            actorId: order.customer_user_id || null,
-            type: 'business_order',
-            title: 'New Order Received',
-            message: `New order #${formatted.order_number || formatted.orderNumber} received (${formatted.items?.length || 1} items).`,
-            data: {
-              profileRole: 'business',
-              targetRole: 'business',
-              businessId: Number(order.business_id),
-              orderId: String(formatted.id),
-              orderNumber: formatted.order_number || formatted.orderNumber,
-            },
-            sendPush: true,
-          }).catch(() => {});
         }
         io.to(`business_${order.business_id}`).emit('order:new_order', formatted);
         io.to(`business:${order.business_id}`).emit('order:new_order', formatted);
+      }
+
+      if (autoAccept && order.customer_user_id) {
+        emitNotification({
+          recipientId: order.customer_user_id,
+          actorId: created?.business?.userId || null,
+          type: 'business_order_update',
+          title: 'Order Auto-Accepted & Preparing',
+          message: `Your order #${formatted.order_number || formatted.orderNumber} from ${evaluated.businessPlain?.businessName || 'Store'} has been accepted and is being prepared.`,
+          data: {
+            profileRole: 'resident',
+            targetRole: 'resident',
+            businessId: Number(order.business_id),
+            orderId: String(formatted.id),
+            orderNumber: formatted.order_number || formatted.orderNumber,
+            status: 'preparing',
+          },
+          sendPush: true,
+        }).catch(() => {});
+      }
+
+      if (created?.business?.userId) {
+        emitNotification({
+          recipientId: created.business.userId,
+          actorId: order.customer_user_id || null,
+          type: 'business_order',
+          title: autoAccept ? 'New Order Auto-Accepted' : 'New Order Received',
+          message: autoAccept
+            ? `Order #${formatted.order_number || formatted.orderNumber} was automatically accepted into Preparing (${formatted.items?.length || 1} items).`
+            : `New order #${formatted.order_number || formatted.orderNumber} received (${formatted.items?.length || 1} items).`,
+          data: {
+            profileRole: 'business',
+            targetRole: 'business',
+            businessId: Number(order.business_id),
+            orderId: String(formatted.id),
+            orderNumber: formatted.order_number || formatted.orderNumber,
+            status: initialStatus,
+            soundAlert: evaluated.businessPlain?.sound_alerts !== false,
+          },
+          sendPush: true,
+        }).catch(() => {});
+
+        // Low stock push alert if enabled in Store Settings
+        if (evaluated.businessPlain?.low_stock_alerts !== false && Array.isArray(evaluated.orderItemsToCreate)) {
+          const orderedIds = [...new Set(evaluated.orderItemsToCreate.map((i) => Number(i.product_id)).filter(Boolean))];
+          if (orderedIds.length > 0) {
+            BusinessProduct.findAll({
+              where: { id: { [Op.in]: orderedIds }, is_deleted: false },
+              attributes: ['id', 'name', 'available_quantity', 'low_stock_threshold', 'track_inventory', 'stock_status'],
+            }).then((prods) => {
+              const lowProds = (prods || []).filter((pr) => {
+                if (pr.track_inventory === false) return false;
+                const avail = Number(pr.available_quantity || 0);
+                const threshold = Number(pr.low_stock_threshold || 5);
+                return avail <= threshold || pr.stock_status === 'low_stock' || pr.stock_status === 'out_of_stock';
+              });
+              for (const lp of lowProds) {
+                emitNotification({
+                  recipientId: created.business.userId,
+                  type: 'low_stock_alert',
+                  title: lp.available_quantity <= 0 ? `Out of Stock: ${lp.name}` : `Low Stock Alert: ${lp.name}`,
+                  message: lp.available_quantity <= 0
+                    ? `${lp.name} just ran out of stock after Order #${formatted.order_number}.`
+                    : `Only ${lp.available_quantity} left for ${lp.name} (threshold: ${lp.low_stock_threshold || 5}).`,
+                  data: {
+                    profileRole: 'business',
+                    targetRole: 'business',
+                    businessId: Number(order.business_id),
+                    productId: Number(lp.id),
+                    target: 'low_stock',
+                  },
+                  sendPush: true,
+                }).catch(() => {});
+              }
+            }).catch(() => {});
+          }
+        }
       }
     } catch (e) {
       console.warn('[Socket Order Error]', e.message);

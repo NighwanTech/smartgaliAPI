@@ -21,6 +21,7 @@ import {
 } from '../business_kyc/business_kyc.service.js';
 import { emitNotification } from '../notification/notification.service.js';
 import { audit } from '../audit_log/audit_log.service.js';
+import { getIO } from '../../socket.js';
 
 const serializeAvailabilityDays = (val) => {
   if (val === undefined || val === null) return null;
@@ -279,9 +280,23 @@ const normalizeProfileInput = async (raw = {}, isUpdate = false) => {
     mapped.coverage_scope = 'PUBLIC';
   }
 
-  if (raw.default_radius_km !== undefined || raw.defaultRadiusKm !== undefined || raw.radius_km !== undefined) {
-    mapped.default_radius_km =
-      toNullableFloat(raw.default_radius_km ?? raw.defaultRadiusKm ?? raw.radius_km) ?? 10.0;
+  if (
+    raw.default_radius_km !== undefined ||
+    raw.defaultRadiusKm !== undefined ||
+    raw.delivery_radius_km !== undefined ||
+    raw.deliveryRadiusKm !== undefined ||
+    raw.radius_km !== undefined
+  ) {
+    const parsedRadius = toNullableFloat(
+      raw.default_radius_km ??
+        raw.defaultRadiusKm ??
+        raw.delivery_radius_km ??
+        raw.deliveryRadiusKm ??
+        raw.radius_km
+    );
+    if (parsedRadius !== null) {
+      mapped.default_radius_km = Math.min(50.0, Math.max(1.0, parsedRadius));
+    }
   } else if (!isUpdate) {
     mapped.default_radius_km = 10.0;
   }
@@ -296,6 +311,30 @@ const normalizeProfileInput = async (raw = {}, isUpdate = false) => {
     mapped.is_open = toBool(raw.is_open ?? raw.isOpen, true);
   } else if (!isUpdate) {
     mapped.is_open = true;
+  }
+
+  if (raw.auto_accept_orders !== undefined || raw.autoAcceptOrders !== undefined) {
+    mapped.auto_accept_orders = toBool(raw.auto_accept_orders ?? raw.autoAcceptOrders, false);
+  } else if (!isUpdate) {
+    mapped.auto_accept_orders = false;
+  }
+
+  if (raw.cod_enabled !== undefined || raw.codEnabled !== undefined) {
+    mapped.cod_enabled = toBool(raw.cod_enabled ?? raw.codEnabled, true);
+  } else if (!isUpdate) {
+    mapped.cod_enabled = true;
+  }
+
+  if (raw.sound_alerts !== undefined || raw.soundAlerts !== undefined) {
+    mapped.sound_alerts = toBool(raw.sound_alerts ?? raw.soundAlerts, true);
+  } else if (!isUpdate) {
+    mapped.sound_alerts = true;
+  }
+
+  if (raw.low_stock_alerts !== undefined || raw.lowStockAlerts !== undefined) {
+    mapped.low_stock_alerts = toBool(raw.low_stock_alerts ?? raw.lowStockAlerts, true);
+  } else if (!isUpdate) {
+    mapped.low_stock_alerts = true;
   }
 
   if (raw.is_active !== undefined || raw.isActive !== undefined) {
@@ -477,6 +516,15 @@ export const formatBusinessProfile = (instance, extras = {}) => {
     verification_status: p.verification_status || (Boolean(p.is_verified) ? 'approved' : (p.remark ? 'rejected' : 'pending')),
     is_featured: Boolean(p.is_featured),
     is_open: p.is_open !== undefined ? Boolean(p.is_open) : true,
+    isOpen: p.is_open !== undefined ? Boolean(p.is_open) : true,
+    auto_accept_orders: p.auto_accept_orders !== undefined ? Boolean(p.auto_accept_orders) : false,
+    autoAcceptOrders: p.auto_accept_orders !== undefined ? Boolean(p.auto_accept_orders) : false,
+    cod_enabled: p.cod_enabled !== undefined ? Boolean(p.cod_enabled) : true,
+    codEnabled: p.cod_enabled !== undefined ? Boolean(p.cod_enabled) : true,
+    sound_alerts: p.sound_alerts !== undefined ? Boolean(p.sound_alerts) : true,
+    soundAlerts: p.sound_alerts !== undefined ? Boolean(p.sound_alerts) : true,
+    low_stock_alerts: p.low_stock_alerts !== undefined ? Boolean(p.low_stock_alerts) : true,
+    lowStockAlerts: p.low_stock_alerts !== undefined ? Boolean(p.low_stock_alerts) : true,
     is_active: p.is_active !== undefined ? Boolean(p.is_active) : true,
     owner_name: extras.owner_name ?? p.owner_name ?? p.user?.userName ?? null,
     legal_entity_type: p.legal_entity_type || 'proprietorship',
@@ -1398,12 +1446,166 @@ export const updateProfile = async (id, updateData) => {
             transaction: t,
           });
         }
+      } else if (mapped.default_radius_km !== undefined) {
+        await BusinessCoverageArea.update(
+          {
+            radius_km: mapped.default_radius_km,
+            resolved_radius_km: mapped.default_radius_km,
+            updated_by: actorId,
+            updatedAt: new Date(),
+          },
+          {
+            where: {
+              business_id: Number(id),
+              coverage_method: 'RADIUS',
+              is_deleted: false,
+            },
+            transaction: t,
+          }
+        );
       }
     }
   });
 
   invalidateSearchQueryCache().catch(() => {});
   return getProfileById(id, { _includePrivateKyc: true });
+};
+
+const formatStoreSettingsPayload = (profile) => {
+  const p = profile.toJSON ? profile.toJSON() : { ...profile };
+  const radius =
+    p.default_radius_km !== null && p.default_radius_km !== undefined
+      ? Number(p.default_radius_km)
+      : 5.0;
+  return {
+    business_id: Number(p.id),
+    businessId: Number(p.id),
+    is_open: p.is_open !== undefined ? Boolean(p.is_open) : true,
+    isOpen: p.is_open !== undefined ? Boolean(p.is_open) : true,
+    auto_accept_orders: p.auto_accept_orders !== undefined ? Boolean(p.auto_accept_orders) : false,
+    autoAcceptOrders: p.auto_accept_orders !== undefined ? Boolean(p.auto_accept_orders) : false,
+    cod_enabled: p.cod_enabled !== undefined ? Boolean(p.cod_enabled) : true,
+    codEnabled: p.cod_enabled !== undefined ? Boolean(p.cod_enabled) : true,
+    default_radius_km: radius,
+    defaultRadiusKm: radius,
+    delivery_radius_km: radius,
+    deliveryRadiusKm: radius,
+    sound_alerts: p.sound_alerts !== undefined ? Boolean(p.sound_alerts) : true,
+    soundAlerts: p.sound_alerts !== undefined ? Boolean(p.sound_alerts) : true,
+    low_stock_alerts: p.low_stock_alerts !== undefined ? Boolean(p.low_stock_alerts) : true,
+    lowStockAlerts: p.low_stock_alerts !== undefined ? Boolean(p.low_stock_alerts) : true,
+    updated_at: p.updatedAt ?? null,
+  };
+};
+
+export const getStoreSettings = async (businessId) => {
+  await ensureBusinessKycReady();
+  const profile = await BusinessProfile.findOne({
+    where: { id: businessId, is_deleted: false },
+  });
+  if (!profile) return null;
+  return formatStoreSettingsPayload(profile);
+};
+
+export const getStoreSettingsByUserId = async (userId) => {
+  await ensureBusinessKycReady();
+  const profile = await BusinessProfile.findOne({
+    where: { userId, is_deleted: false },
+    order: [['id', 'DESC']],
+  });
+  if (!profile) return null;
+  return formatStoreSettingsPayload(profile);
+};
+
+export const updateStoreSettings = async (businessId, payload = {}, actorUserId = null) => {
+  await ensureBusinessKycReady();
+  await businessCoverageService.ensureCoverageRadiusSchemaReady();
+  const profile = await BusinessProfile.findOne({
+    where: { id: businessId, is_deleted: false },
+  });
+  if (!profile) return null;
+
+  const patch = {};
+  if (payload.is_open !== undefined || payload.isOpen !== undefined) {
+    patch.is_open = toBool(payload.is_open ?? payload.isOpen, true);
+  }
+  if (payload.auto_accept_orders !== undefined || payload.autoAcceptOrders !== undefined) {
+    patch.auto_accept_orders = toBool(payload.auto_accept_orders ?? payload.autoAcceptOrders, false);
+  }
+  if (payload.cod_enabled !== undefined || payload.codEnabled !== undefined) {
+    patch.cod_enabled = toBool(payload.cod_enabled ?? payload.codEnabled, true);
+  }
+  if (payload.sound_alerts !== undefined || payload.soundAlerts !== undefined) {
+    patch.sound_alerts = toBool(payload.sound_alerts ?? payload.soundAlerts, true);
+  }
+  if (payload.low_stock_alerts !== undefined || payload.lowStockAlerts !== undefined) {
+    patch.low_stock_alerts = toBool(payload.low_stock_alerts ?? payload.lowStockAlerts, true);
+  }
+  const rawRadius =
+    payload.default_radius_km ??
+    payload.defaultRadiusKm ??
+    payload.delivery_radius_km ??
+    payload.deliveryRadiusKm ??
+    payload.radius_km;
+  if (rawRadius !== undefined) {
+    const parsedRadius = toNullableFloat(rawRadius);
+    if (parsedRadius !== null) {
+      patch.default_radius_km = Math.min(50.0, Math.max(1.0, parsedRadius));
+    }
+  }
+
+  if (Object.keys(patch).length > 0) {
+    await sequelize.transaction(async (t) => {
+      await profile.update(
+        {
+          ...patch,
+          updated_by: actorUserId ? Number(actorUserId) : profile.updated_by,
+          updatedAt: new Date(),
+        },
+        { transaction: t }
+      );
+
+      // Sync active RADIUS coverage rows so customer discovery reflects the updated radius
+      if (patch.default_radius_km !== undefined) {
+        await BusinessCoverageArea.update(
+          {
+            radius_km: patch.default_radius_km,
+            resolved_radius_km: patch.default_radius_km,
+            updated_by: actorUserId ? Number(actorUserId) : null,
+            updatedAt: new Date(),
+          },
+          {
+            where: {
+              business_id: Number(businessId),
+              coverage_method: 'RADIUS',
+              is_deleted: false,
+            },
+            transaction: t,
+          }
+        );
+      }
+    });
+  }
+
+  invalidateSearchQueryCache().catch(() => {});
+  const refreshed = await BusinessProfile.findOne({
+    where: { id: businessId, is_deleted: false },
+  });
+  const settings = formatStoreSettingsPayload(refreshed || profile);
+
+  try {
+    const io = getIO();
+    if (io) {
+      io.to(`business_${businessId}`).emit('business:settings_updated', settings);
+      io.to(`business:${businessId}`).emit('business:settings_updated', settings);
+      if (profile.userId) {
+        io.to(`user_${profile.userId}`).emit('business:settings_updated', settings);
+        io.to(`user:${profile.userId}`).emit('business:settings_updated', settings);
+      }
+    }
+  } catch (_) {}
+
+  return settings;
 };
 
 export const getBusinessCoverage = async (businessId) => {

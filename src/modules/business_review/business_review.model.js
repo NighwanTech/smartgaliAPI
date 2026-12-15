@@ -38,6 +38,30 @@ const BusinessReview = sequelize.define('BusinessReview', {
     type: DataTypes.TEXT,
     allowNull: true,
   },
+  photos: {
+    type: DataTypes.JSON,
+    allowNull: true,
+  },
+  aspects: {
+    type: DataTypes.JSON,
+    allowNull: true,
+  },
+  highlights: {
+    type: DataTypes.JSON,
+    allowNull: true,
+  },
+  reply_text: {
+    type: DataTypes.TEXT,
+    allowNull: true,
+  },
+  replied_at: {
+    type: DataTypes.DATE,
+    allowNull: true,
+  },
+  replied_by: {
+    type: DataTypes.BIGINT,
+    allowNull: true,
+  },
   ...commonFields
 }, {
   timestamps: false,

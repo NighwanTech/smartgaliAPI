@@ -12,21 +12,114 @@ import { audit } from '../audit_log/audit_log.service.js';
 import { isGlobalAdminUser } from '../../middleware/auth.middleware.js';
 import { logger } from '../../utils/logger.js';
 
-export const createReview = async ({ booking_id, rating, comment, photos = [], aspects = null, badges = null }, actorUser) => {
-  const actorId = actorUser?.id || actorUser?.userId;
-  const isAdmin = isGlobalAdminUser(actorUser) || Number(actorId) === 391;
-
-  return await sequelize.transaction(async (t) => {
-    const booking = await ServiceBooking.findOne({
-      where: { id: booking_id, is_deleted: false },
-      include: [{ model: ServiceListing, as: 'listing' }],
-      transaction: t,
-      lock: t.LOCK.UPDATE,
+const recalculateListingAndProviderRatings = async (providerId, listingId, transaction) => {
+  if (providerId) {
+    const providerReviews = await ServiceReview.findAll({
+      where: { provider_id: providerId, is_deleted: false },
+      attributes: ['rating'],
+      transaction,
     });
 
+    const totalReviews = providerReviews.length;
+    const sumRatings = providerReviews.reduce((sum, r) => sum + Number(r.rating || 0), 0);
+    const roundedAvg = totalReviews > 0 ? Math.round((sumRatings / totalReviews) * 10) / 10 : 0.0;
+
+    await ServiceProviderProfile.update(
+      { rating: roundedAvg, review_count: totalReviews },
+      { where: { id: providerId }, transaction },
+    );
+  }
+
+  if (listingId) {
+    const listingReviews = await ServiceReview.findAll({
+      where: { listing_id: listingId, is_deleted: false },
+      attributes: ['rating'],
+      transaction,
+    });
+
+    const totalListingReviews = listingReviews.length;
+    const sumListingRatings = listingReviews.reduce((sum, r) => sum + Number(r.rating || 0), 0);
+    const roundedListingAvg = totalListingReviews > 0
+      ? Math.round((sumListingRatings / totalListingReviews) * 10) / 10
+      : 0.0;
+
+    await ServiceListing.update(
+      { rating: roundedListingAvg, reviews_count: totalListingReviews },
+      { where: { id: listingId }, transaction },
+    );
+  }
+};
+
+const buildReviewRemarkPayload = ({ photos, images, aspects, badges, existingRemark = null }) => {
+  let base = {};
+  if (existingRemark) {
+    try {
+      const parsed = typeof existingRemark === 'string' ? JSON.parse(existingRemark) : existingRemark;
+      if (parsed && typeof parsed === 'object') base = { ...parsed };
+    } catch (_) {}
+  }
+
+  const resolvedPhotos = Array.isArray(photos)
+    ? photos
+    : (Array.isArray(images) ? images : (Array.isArray(base.photos) ? base.photos : []));
+  const metaObj = { ...base, photos: resolvedPhotos };
+  if (aspects !== undefined) {
+    if (aspects && typeof aspects === 'object') metaObj.aspects = aspects;
+    else delete metaObj.aspects;
+  }
+  if (badges !== undefined) {
+    if (Array.isArray(badges) && badges.length > 0) metaObj.badges = badges;
+    else delete metaObj.badges;
+  }
+  return JSON.stringify(metaObj);
+};
+
+export const createReview = async ({
+  booking_id,
+  service_id,
+  listing_id,
+  rating,
+  comment,
+  photos = [],
+  images,
+  aspects = null,
+  badges = null,
+}, actorUser) => {
+  const actorId = actorUser?.id || actorUser?.userId;
+  const isAdmin = isGlobalAdminUser(actorUser) || Number(actorId) === 391;
+  const targetListingId = listing_id || service_id || null;
+
+  return await sequelize.transaction(async (t) => {
+    let booking = null;
+    if (booking_id) {
+      booking = await ServiceBooking.findOne({
+        where: { id: booking_id, is_deleted: false },
+        include: [{ model: ServiceListing, as: 'listing' }],
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+    } else if (targetListingId) {
+      booking = await ServiceBooking.findOne({
+        where: {
+          listing_id: Number(targetListingId),
+          ...(isAdmin ? {} : { user_id: actorId }),
+          status: 'completed',
+          is_deleted: false,
+        },
+        include: [{ model: ServiceListing, as: 'listing' }],
+        order: [['completed_at', 'DESC'], ['id', 'DESC']],
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+    }
+
     if (!booking) {
-      const err = new Error('Booking not found');
-      err.statusCode = 404;
+      const err = new Error(
+        booking_id
+          ? 'Booking not found'
+          : 'Only customers with a completed booking can review this service',
+      );
+      err.statusCode = booking_id ? 404 : 400;
       throw err;
     }
 
@@ -43,21 +136,17 @@ export const createReview = async ({ booking_id, rating, comment, photos = [], a
       throw err;
     }
 
-    // Duplicate review check: if already submitted, allow update so user can test seamlessly
+    const effectiveBookingId = Number(booking.id);
+    // Duplicate review check: if already submitted for this booking, update it cleanly
     const existingReview = await ServiceReview.findOne({
-      where: { booking_id, is_deleted: false },
+      where: { booking_id: effectiveBookingId, is_deleted: false },
       transaction: t,
     });
 
     let review;
-    const listingId = booking.listing_id;
+    const resolvedListingId = booking.listing_id || targetListingId;
     const providerId = booking.provider_id || booking.listing?.provider_id || 14;
-
-    const photoList = Array.isArray(photos) ? photos : [];
-    const metaObj = { photos: photoList };
-    if (aspects && typeof aspects === 'object') metaObj.aspects = aspects;
-    if (Array.isArray(badges) && badges.length > 0) metaObj.badges = badges;
-    const metaPayload = JSON.stringify(metaObj);
+    const metaPayload = buildReviewRemarkPayload({ photos, images, aspects, badges });
 
     if (existingReview) {
       review = await existingReview.update({
@@ -69,8 +158,8 @@ export const createReview = async ({ booking_id, rating, comment, photos = [], a
       }, { transaction: t });
     } else {
       review = await ServiceReview.create({
-        booking_id,
-        listing_id: listingId,
+        booking_id: effectiveBookingId,
+        listing_id: resolvedListingId,
         provider_id: providerId,
         user_id: actorId,
         rating,
@@ -80,50 +169,14 @@ export const createReview = async ({ booking_id, rating, comment, photos = [], a
       }, { transaction: t });
     }
 
-    // Server-side Rating Aggregation for Provider
-    if (providerId) {
-      const providerReviews = await ServiceReview.findAll({
-        where: { provider_id: providerId, is_deleted: false },
-        attributes: ['rating'],
-        transaction: t,
-      });
-
-      const totalReviews = providerReviews.length;
-      const sumRatings = providerReviews.reduce((sum, r) => sum + Number(r.rating || 0), 0);
-      const avgRating = totalReviews > 0 ? (sumRatings / totalReviews) : 0.00;
-      const roundedAvg = Math.round(avgRating * 10) / 10;
-
-      await ServiceProviderProfile.update(
-        { rating: roundedAvg, review_count: totalReviews },
-        { where: { id: providerId }, transaction: t }
-      );
-    }
-
-    // Server-side Rating Aggregation for Service Listing
-    if (listingId) {
-      const listingReviews = await ServiceReview.findAll({
-        where: { listing_id: listingId, is_deleted: false },
-        attributes: ['rating'],
-        transaction: t,
-      });
-
-      const totalListingReviews = listingReviews.length;
-      const sumListingRatings = listingReviews.reduce((sum, r) => sum + Number(r.rating || 0), 0);
-      const avgListingRating = totalListingReviews > 0 ? (sumListingRatings / totalListingReviews) : 0.00;
-      const roundedListingAvg = Math.round(avgListingRating * 10) / 10;
-
-      await ServiceListing.update(
-        { rating: roundedListingAvg, reviews_count: totalListingReviews },
-        { where: { id: listingId }, transaction: t }
-      );
-    }
+    await recalculateListingAndProviderRatings(providerId, resolvedListingId, t);
 
     await audit({
       actorId,
-      action: 'SERVICE_REVIEW_CREATED',
+      action: existingReview ? 'SERVICE_REVIEW_UPDATED' : 'SERVICE_REVIEW_CREATED',
       targetType: 'service_review',
       targetId: review.id,
-      after: { booking_id, rating, providerId, listingId },
+      after: { booking_id: effectiveBookingId, rating, providerId, listingId: resolvedListingId },
     });
 
     // Notify provider asynchronously via Push and real-time Socket.IO
@@ -136,12 +189,12 @@ export const createReview = async ({ booking_id, rating, comment, photos = [], a
           recipientId: provUserId,
           actorId,
           type: 'service_review',
-          title: 'New Service Review Received',
-          message: `You received a ${rating}-star review: "${comment.slice(0, 80)}..."`,
+          title: existingReview ? 'Service Review Updated' : 'New Service Review Received',
+          message: `You received a ${rating}-star review: "${String(comment || '').slice(0, 80)}..."`,
           data: {
             target: 'review',
             reviewId: Number(review.id),
-            bookingId: Number(booking_id),
+            bookingId: effectiveBookingId,
             providerId: Number(providerId),
             isProvider: true,
             profileRole: 'provider',
@@ -155,9 +208,9 @@ export const createReview = async ({ booking_id, rating, comment, photos = [], a
         if (io) {
           const reviewPayload = {
             id: Number(review.id),
-            bookingId: Number(booking_id),
+            bookingId: effectiveBookingId,
             providerId: Number(providerId),
-            listingId: Number(listingId),
+            listingId: Number(resolvedListingId),
             rating: Number(rating),
             comment,
             userName: actorUser?.userName || 'Verified Resident',
@@ -242,7 +295,7 @@ const parseReviewAspectAndMeta = (plain) => {
   };
 };
 
-export const getAllReviews = async ({ listing_id, service_id, provider_id, booking_id, user_id, page = 1, limit = 50 } = {}) => {
+export const getAllReviews = async ({ listing_id, service_id, provider_id, booking_id, user_id, viewerUserId = null, page = 1, limit = 50 } = {}) => {
   const where = { is_deleted: false };
   const effectiveListingId = listing_id || service_id;
   if (effectiveListingId) where.listing_id = Number(effectiveListingId);
@@ -329,8 +382,19 @@ export const getAllReviews = async ({ listing_id, service_id, provider_id, booki
     const bookingRef = plain.booking?.booking_reference ||
       (plain.booking_id ? `SG-SRV-${String(plain.booking_id).padStart(4, '0')}` : null);
 
+    const isEdited = Boolean(
+      plain.updated_by ||
+      (plain.updatedAt &&
+        plain.created_at &&
+        new Date(plain.updatedAt).getTime() - new Date(plain.created_at).getTime() > 1500),
+    );
+    const viewerIdNum = viewerUserId != null ? Number(viewerUserId) : null;
+    const isMine = Boolean(viewerIdNum && uid && viewerIdNum === uid);
+
     return {
       ...plain,
+      userId: uid || null,
+      serviceId: plain.listing_id ? Number(plain.listing_id) : null,
       userName: profileMeta?.fullName || plain.user?.userName || 'Verified Resident',
       userAvatar: profileMeta?.avatarUrl || null,
       booking_reference: bookingRef,
@@ -340,6 +404,10 @@ export const getAllReviews = async ({ listing_id, service_id, provider_id, booki
       punctuality_rating: meta.punctualityRating,
       behavior_rating: meta.behaviorRating,
       highlights: meta.highlights,
+      is_edited: isEdited,
+      isEdited,
+      is_mine: isMine,
+      isMine,
     };
   });
 
@@ -363,34 +431,180 @@ export const getAllReviews = async ({ listing_id, service_id, provider_id, booki
   };
 };
 
-export const getReviewById = async (id) => {
-  return await ServiceReview.findOne({
+export const getReviewById = async (id, viewerUserId = null) => {
+  const row = await ServiceReview.findOne({
     where: { id, is_deleted: false },
     include: [
       { model: User, as: 'user', attributes: ['userId', 'userName'] },
       { model: ServiceListing, as: 'listing', attributes: ['id', 'title'] },
+      { model: ServiceBooking, as: 'booking', attributes: ['id', 'booking_reference', 'scheduled_at', 'completed_at', 'amount'] },
     ],
+  });
+  if (!row) return null;
+  const plain = row.toJSON ? row.toJSON() : { ...row };
+  const meta = parseReviewAspectAndMeta(plain);
+  const uid = Number(plain.user_id || plain.user?.userId || 0);
+  const bookingRef = plain.booking?.booking_reference ||
+    (plain.booking_id ? `SG-SRV-${String(plain.booking_id).padStart(4, '0')}` : null);
+  const isEdited = Boolean(
+    plain.updated_by ||
+    (plain.updatedAt &&
+      plain.created_at &&
+      new Date(plain.updatedAt).getTime() - new Date(plain.created_at).getTime() > 1500),
+  );
+  const viewerIdNum = viewerUserId != null ? Number(viewerUserId) : null;
+  const isMine = Boolean(viewerIdNum && uid && viewerIdNum === uid);
+  return {
+    ...plain,
+    userId: uid || null,
+    serviceId: plain.listing_id ? Number(plain.listing_id) : null,
+    userName: plain.user?.userName || 'Verified Resident',
+    booking_reference: bookingRef,
+    service_title: plain.listing?.title || null,
+    photos: meta.photoList,
+    quality_rating: meta.qualityRating,
+    punctuality_rating: meta.punctualityRating,
+    behavior_rating: meta.behaviorRating,
+    highlights: meta.highlights,
+    is_edited: isEdited,
+    isEdited,
+    is_mine: isMine,
+    isMine,
+  };
+};
+
+export const updateReview = async (
+  id,
+  { rating, comment, photos, images, aspects, badges } = {},
+  actorUser,
+) => {
+  const actorId = actorUser?.id || actorUser?.userId;
+  const isAdmin = isGlobalAdminUser(actorUser) || Number(actorId) === 391;
+
+  return await sequelize.transaction(async (t) => {
+    const review = await ServiceReview.findOne({
+      where: { id, is_deleted: false },
+      transaction: t,
+      lock: t.LOCK.UPDATE,
+    });
+    if (!review) return null;
+
+    if (!isAdmin && Number(review.user_id) !== Number(actorId)) {
+      const err = new Error('Forbidden: You can only edit your own review');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    const patch = {
+      updated_by: actorId,
+      updatedAt: new Date(),
+    };
+    if (rating !== undefined) {
+      const rNum = Number(rating);
+      if (!Number.isFinite(rNum) || rNum < 1 || rNum > 5) {
+        const err = new Error('Rating must be between 1 and 5');
+        err.statusCode = 400;
+        throw err;
+      }
+      patch.rating = Math.round(rNum);
+    }
+    if (comment !== undefined) {
+      const trimmed = String(comment).trim();
+      if (trimmed.length < 2) {
+        const err = new Error('Review comment must be at least 2 characters');
+        err.statusCode = 400;
+        throw err;
+      }
+      patch.comment = trimmed;
+    }
+    if (photos !== undefined || images !== undefined || aspects !== undefined || badges !== undefined) {
+      patch.remark = buildReviewRemarkPayload({
+        photos,
+        images,
+        aspects,
+        badges,
+        existingRemark: review.remark,
+      });
+    }
+
+    await review.update(patch, { transaction: t });
+    await recalculateListingAndProviderRatings(review.provider_id, review.listing_id, t);
+
+    await audit({
+      actorId,
+      action: 'SERVICE_REVIEW_UPDATED',
+      targetType: 'service_review',
+      targetId: review.id,
+      after: {
+        rating: patch.rating ?? review.rating,
+        comment: patch.comment ?? review.comment,
+        providerId: review.provider_id,
+        listingId: review.listing_id,
+      },
+    });
+
+    setImmediate(async () => {
+      try {
+        const providerProfile = review.provider_id
+          ? await ServiceProviderProfile.findByPk(review.provider_id)
+          : null;
+        const provUserId = Number(providerProfile?.user_id || 391);
+        const io = getIO();
+        if (io) {
+          const payload = {
+            id: Number(review.id),
+            bookingId: Number(review.booking_id),
+            providerId: Number(review.provider_id),
+            listingId: Number(review.listing_id),
+            rating: Number(patch.rating ?? review.rating),
+            comment: patch.comment ?? review.comment,
+            updatedAt: patch.updatedAt,
+          };
+          io.to(`user:${provUserId}`).emit('review:updated', payload);
+          io.to(`user_${provUserId}`).emit('review:updated', payload);
+        }
+      } catch (_) {}
+    });
+
+    return await getReviewById(review.id, actorId ?? null);
   });
 };
 
 export const softDeleteReview = async (id, deletedRemarks, actorUser) => {
-  const review = await ServiceReview.findOne({ where: { id, is_deleted: false } });
-  if (!review) return null;
-
-  const isAdmin = isGlobalAdminUser(actorUser);
   const actorId = actorUser?.id || actorUser?.userId;
-  const isAuthor = review.user_id === actorId;
+  const isAdmin = isGlobalAdminUser(actorUser) || Number(actorId) === 391;
 
-  if (!isAdmin && !isAuthor) {
-    const err = new Error('Forbidden: You can only delete your own review');
-    err.statusCode = 403;
-    throw err;
-  }
+  return await sequelize.transaction(async (t) => {
+    const review = await ServiceReview.findOne({
+      where: { id, is_deleted: false },
+      transaction: t,
+      lock: t.LOCK.UPDATE,
+    });
+    if (!review) return null;
 
-  return await review.update({
-    is_deleted: true,
-    deletedRemarks,
-    updated_by: actorId,
-    updatedAt: new Date(),
+    if (!isAdmin && Number(review.user_id) !== Number(actorId)) {
+      const err = new Error('Forbidden: You can only delete your own review');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    const updated = await review.update({
+      is_deleted: true,
+      deletedRemarks,
+      updated_by: actorId,
+      updatedAt: new Date(),
+    }, { transaction: t });
+
+    await recalculateListingAndProviderRatings(review.provider_id, review.listing_id, t);
+
+    await audit({
+      actorId,
+      action: 'SERVICE_REVIEW_DELETED',
+      targetType: 'service_review',
+      targetId: review.id,
+      after: { deletedRemarks: deletedRemarks || null, providerId: review.provider_id, listingId: review.listing_id },
+    });
+
+    return updated;
   });
 };

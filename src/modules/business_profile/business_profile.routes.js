@@ -86,8 +86,11 @@ router.get('/resolve-pin', optionalAuthenticate, businessProfileController.resol
 router.get('/nearby', optionalAuthenticate, businessProfileController.getNearbyBusinesses);
 router.get('/search-suggestions', optionalAuthenticate, businessProfileController.getSearchSuggestions);
 
-// Current owner profile
+// Current owner profile & settings
 router.get('/me', authenticate, requireBusinessOwnerOrAdmin, businessProfileController.getMyProfile);
+router.get('/me/settings', authenticate, requireBusinessOwnerOrAdmin, businessProfileController.getMySettings);
+router.put('/me/settings', authenticate, requireBusinessOwnerOrAdmin, businessProfileController.updateMySettings);
+router.patch('/me/settings', authenticate, requireBusinessOwnerOrAdmin, businessProfileController.updateMySettings);
 
 // Resident Follow & Shop Updates routes (must precede '/:id')
 router.get('/following/me', authenticate, businessProfileController.getFollowedBusinesses);
@@ -125,7 +128,10 @@ router.post(
   businessProfileController.revokeSocietyAccess
 );
 
-// Single business profile CRUD, follow & coverage
+// Single business profile CRUD, settings, follow & coverage
+router.get('/:id/settings', authenticate, requireBusinessOwnerOrAdmin, attachBusinessIdParam, businessProfileController.getStoreSettings);
+router.put('/:id/settings', authenticate, requireBusinessOwnerOrAdmin, attachBusinessIdParam, businessProfileController.updateStoreSettings);
+router.patch('/:id/settings', authenticate, requireBusinessOwnerOrAdmin, attachBusinessIdParam, businessProfileController.updateStoreSettings);
 router.get('/:id', optionalAuthenticate, businessProfileController.getProfileById);
 router.post('/:id/follow', authenticate, businessProfileController.followBusiness);
 router.delete('/:id/follow', authenticate, businessProfileController.unfollowBusiness);

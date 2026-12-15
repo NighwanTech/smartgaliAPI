@@ -2,7 +2,7 @@ import express from 'express';
 import * as serviceReviewController from './service_review.controller.js';
 import { authenticate, optionalAuthenticate } from '../../middleware/auth.middleware.js';
 import { validateBody } from '../../middleware/validation.middleware.js';
-import { createReviewSchema } from './service_review.validation.js';
+import { createReviewSchema, updateReviewSchema } from './service_review.validation.js';
 import { uploadImage } from '../../utils/fileUpload.js';
 
 const router = express.Router();
@@ -34,6 +34,8 @@ router.post('/upload-photo', authenticate, extractReviewPhoto, serviceReviewCont
 router.post('/', authenticate, validateBody(createReviewSchema), serviceReviewController.createReview);
 router.get('/', optionalAuthenticate, serviceReviewController.getAllReviews);
 router.get('/:id', optionalAuthenticate, serviceReviewController.getReviewById);
+router.put('/:id', authenticate, validateBody(updateReviewSchema), serviceReviewController.updateReview);
+router.patch('/:id', authenticate, validateBody(updateReviewSchema), serviceReviewController.updateReview);
 router.delete('/:id', authenticate, serviceReviewController.deleteReview);
 
 export default router;

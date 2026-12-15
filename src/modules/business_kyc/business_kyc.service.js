@@ -38,6 +38,10 @@ const BUSINESS_PROFILE_KYC_COLUMNS = [
   ['reviewed_at', 'DATETIME NULL'],
   ['terms_accepted', 'TINYINT(1) NOT NULL DEFAULT 0'],
   ['terms_accepted_at', 'DATETIME NULL'],
+  ['auto_accept_orders', 'TINYINT(1) NOT NULL DEFAULT 0'],
+  ['cod_enabled', 'TINYINT(1) NOT NULL DEFAULT 1'],
+  ['sound_alerts', 'TINYINT(1) NOT NULL DEFAULT 1'],
+  ['low_stock_alerts', 'TINYINT(1) NOT NULL DEFAULT 1'],
 ];
 
 const DEFAULT_COMMON_RULES = [
